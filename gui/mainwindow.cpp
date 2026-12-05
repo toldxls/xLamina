@@ -73,6 +73,46 @@ static const char* kOutputHelp[] = {
 // (CB since 0.6.23: CBn is the better of the two)
 static bool isMenuOutput(int i) { return i == 3 || i == 4 || i == 5; }
 static const int kMaxRecent = 8;
+// a row of the frame list that is the dust map in use (a file of the open folder): listed, grey, never stacked
+static const int kDustRowRole = Qt::UserRole + 1;
+
+namespace {
+// The wheel changes a setting only when that setting has the keyboard focus (it was clicked or tabbed to). With the
+// pointer merely over a list or a number, scrolling the panel changed that setting without a word: Output went to
+// Half resolution that way. Without the focus the wheel goes on to whatever is behind (the panel scrolls).
+class WheelGuard : public QObject {
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (e->type() != QEvent::Wheel) return false;
+        QWidget* w = qobject_cast<QWidget*>(o);
+        if (!w || w->hasFocus()) return false;
+        e->ignore();
+        return true;
+    }
+};
+void guardWheel(QWidget* root) {
+    static WheelGuard* guard = new WheelGuard(qApp);
+    for (QWidget* w : root->findChildren<QWidget*>())
+        if (qobject_cast<QComboBox*>(w) || qobject_cast<QAbstractSpinBox*>(w) || qobject_cast<QSlider*>(w)) {
+            w->setFocusPolicy(Qt::StrongFocus);   // (the default, WheelFocus, takes the focus with the wheel itself)
+            w->installEventFilter(guard);
+        }
+}
+
+// Field of view to four decimals, written without the zeros at the end: 1.49 mm, 1.4873 mm
+class FovSpin : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+    QString textFromValue(double v) const override {
+        QString s = locale().toString(v, 'f', 4);
+        const QString point = locale().decimalPoint();
+        const int dot = s.indexOf(point);
+        if (dot >= 0) while (s.size() > dot + 3 && s.endsWith('0')) s.chop(1);   // two decimals at least
+        return s;
+    }
+};
+}
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle(QString("xLamina %1").arg(XLAMINA_VERSION));
@@ -91,7 +131,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     if (qEnvironmentVariableIsSet("XLAMINA_LOG_VIEWS")) connect(worker_.player(), &LivePlayer::passStats, this, &MainWindow::onLog);   // developer aid
     connect(view_, &ImageView::viewChanged, this, &MainWindow::updateViewWindow);
     connect(view_, &ImageView::measured, this, [this](QString len) {
-        statusBar()->showMessage(QString("Measured: %1 (%2 line%3 on the image; View > Clear measurements removes them)").arg(len).arg(view_->measureCount()).arg(view_->measureCount() == 1 ? "" : "s"), 10000);
+        note(QString("Measured: %1 (%2 line%3 on the image; View > Clear measurements removes them)").arg(len).arg(view_->measureCount()).arg(view_->measureCount() == 1 ? "" : "s"), 10000);
     });
     connect(fov_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyViewScale(); });
     view_->setScaleBar(appSettings().value("ui/scaleBar", true).toBool());
@@ -184,8 +224,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(&frameLoader_, &ThumbLoader::thumbnail, this, &MainWindow::onFullFrame);
     connect(&compareLoader_, &ThumbLoader::thumbnail, this, &MainWindow::onComparison);
     tick_.setInterval(250);
-    connect(&tick_, &QTimer::timeout, this, [this] {
-        setStage(QString("%1 — %2 s").arg(stageText_).arg(elapsed_.elapsed() / 1000.0, 0, 'f', 1));
+    connect(&tick_, &QTimer::timeout, this, [this] { setStage(stageLine()); });
+    connect(&worker_, &Worker::notice, this, [this](QString what) {
+        if (bench_ && bench_->running()) return;
+        jobNotice_ = what;   // the latest stands for the earlier ones ("in 3 strips" after "in 2 strips")
+        setStage(stageLine());
     });
     listTick_.setInterval(250);
     connect(&listTick_, &QTimer::timeout, this, [this] {
@@ -235,12 +278,14 @@ void MainWindow::buildMenus() {
     cmp->setStatusTip("Load another stacker's output (TIFF, JPEG, PNG) as a tab, to flip against xLamina's at the same zoom.");
     saveAct_ = file->addAction("&Save as…", QKeySequence::Save, this, &MainWindow::saveCurrent);
     saveAct_->setEnabled(false);
-    openOutAct_ = file->addAction("Open output &folder", QKeySequence("Ctrl+Shift+O"), this, &MainWindow::openOutputFolder);
+    // (Ctrl+E, for Explorer: it shared Ctrl+Shift+O with Open a whole folder, and a key with two meanings does neither)
+    openOutAct_ = file->addAction("Open output &folder", QKeySequence("Ctrl+E"), this, &MainWindow::openOutputFolder);
     openOutAct_->setEnabled(false);
     file->addSeparator();
     file->addAction("&Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
 
     QMenu* render = menuBar()->addMenu("&Render");
+    render->setToolTipsVisible(true);   // (the Drop, Tick and Sort entries have tooltips, which a menu does not show unless told to)
     renderAct_ = render->addAction("&Render", QKeySequence("F5"), this, &MainWindow::render);
     renderAct_->setShortcuts({QKeySequence("F5"), QKeySequence("Ctrl+R")});
     cancelAct_ = render->addAction("&Cancel", QKeySequence("Esc"), this, &MainWindow::cancel);
@@ -290,7 +335,7 @@ void MainWindow::buildMenus() {
                                 "Shift keeps the line level, upright or at 45°. The middle or right button pans.");
         connect(measureAct_, &QAction::toggled, this, [this](bool on) {
             view_->setMeasure(on);
-            if (on) statusBar()->showMessage(fov_->value() > 0 ? "Measure: drag a line on the image. Shift keeps it level or upright; the right button pans; Backspace removes the last line."
+            if (on) note(fov_->value() > 0 ? "Measure: drag a line on the image. Shift keeps it level or upright; the right button pans; Backspace removes the last line."
                                                               : "Measure: lengths are in pixels until Field of view is set in the Render panel.", 10000);
         });
         view->addAction("&Clear measurements", this, [this] { view_->clearMeasures(); });
@@ -334,7 +379,7 @@ void MainWindow::buildMenus() {
 
     QMenu* cmpMenu = menuBar()->addMenu("&Compare");
     QAction* two = cmpMenu->addAction("&Compare window…", QKeySequence("Ctrl+2"), this, &MainWindow::twoUp);
-    two->setStatusTip("Two images side by side with one pan and zoom: this render's outputs, comparison images, sweep variants. Space flips them.");
+    two->setStatusTip("Two to four images side by side with one pan and zoom: this render's outputs, comparison images, sweep variants. Space flips the first two.");
     QAction* run = cmpMenu->addAction("&Run sweep…", QKeySequence("Ctrl+Shift+R"), this, &MainWindow::runSweep);
     run->setStatusTip("Render B with several settings at once: one alignment, one pass 1 per group, a B per combination; then compare them side by side.");
     QAction* sweep = cmpMenu->addAction("Open &sweep folder…", QKeySequence("Ctrl+Shift+W"), this, &MainWindow::openSweep);
@@ -344,10 +389,10 @@ void MainWindow::buildMenus() {
     QAction* bench = tools->addAction("&Benchmark…", QKeySequence("Ctrl+B"), this, &MainWindow::benchmark);
     bench->setStatusTip("Time the engine under different hardware settings and apply the fastest.");
     tools->addSeparator();
-    tools->addAction("Copy &log", this, [this] { QApplication::clipboard()->setText(log_->toPlainText()); statusBar()->showMessage("Log copied.", 3000); });
-    tools->addAction("Copy &geometry report", this, [this] { QApplication::clipboard()->setText(geometry_->text()); statusBar()->showMessage("Geometry report copied.", 3000); });
+    tools->addAction("Copy &log", this, [this] { QApplication::clipboard()->setText(log_->toPlainText()); note("Log copied.", 3000); });
+    tools->addAction("Copy &geometry report", this, [this] { QApplication::clipboard()->setText(geometry_->text()); note("Geometry report copied.", 3000); });
     tools->addAction("Copy report.&json", this, [this] {
-        if (result_) { QApplication::clipboard()->setText(result_->reportJson); statusBar()->showMessage("report.json copied.", 3000); }
+        if (result_) { QApplication::clipboard()->setText(result_->reportJson); note("report.json copied.", 3000); }
     });
     tools->addSeparator();
     // the outputs that left the Outputs list (A, B0) stay reachable here in developer mode;
@@ -385,7 +430,18 @@ void MainWindow::buildUi() {
     tb->setObjectName("toolbar");
     tb->setMovable(false);
     tb->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    tb->addAction("Open…", this, &MainWindow::chooseFolder)->setToolTip("Browse to the photos (Ctrl+O): select one to open its whole folder,\nor several to stack only those.");
+    // Open: where every session starts. Outlined and a size above the plain toolbar entries, a size below Render
+    QPushButton* openBtn = new QPushButton("Open…");
+    openBtn->setObjectName("openButton");
+    openBtn->setToolTip("Browse to the photos (Ctrl+O): select one to open its whole folder,\nor several to stack only those.");
+    openBtn->setCursor(Qt::PointingHandCursor);
+    openBtn->setMinimumSize(96, 31);
+    openBtn->setStyleSheet("QPushButton { background: transparent; border: 1px solid #7a2fc9; border-radius: 5px; "
+                           "padding: 4px 18px; font-size: 10pt; }"
+                           "QPushButton:hover { background: #7a2fc9; color: white; }"
+                           "QPushButton:pressed { background: #5d1fa0; color: white; }");
+    connect(openBtn, &QPushButton::clicked, this, &MainWindow::chooseFolder);
+    tb->addWidget(openBtn);
     tb->addSeparator();
     renderBtn_ = new QPushButton("Render");
     renderBtn_->setDefault(true);
@@ -400,11 +456,8 @@ void MainWindow::buildUi() {
                               "QPushButton:disabled { background: #4a4a4a; color: #9a9a9a; border-color: #3a3a3a; }");
     cancelBtn_ = new QPushButton("Cancel");
     cancelBtn_->setEnabled(false);
-    saveBtn_ = new QPushButton("Save as…");
-    saveBtn_->setEnabled(false);
     tb->addWidget(renderBtn_);
     tb->addWidget(cancelBtn_);
-    tb->addWidget(saveBtn_);
     tb->addSeparator();
     tb->addAction("Fit", [this] { view_->fit(); })->setToolTip("Fit the image in the view (Ctrl+0, or double-click)");
     tb->addAction("1:1", [this] { view_->actualSize(); })->setToolTip("One image pixel per screen pixel (Ctrl+1)");
@@ -435,7 +488,6 @@ void MainWindow::buildUi() {
     updateAct_->setVisible(false);
     connect(renderBtn_, &QPushButton::clicked, this, &MainWindow::render);
     connect(cancelBtn_, &QPushButton::clicked, this, &MainWindow::cancel);
-    connect(saveBtn_, &QPushButton::clicked, this, &MainWindow::saveCurrent);
 
     // ---- centre: viewer with the output tabs under it
     QWidget* centre = new QWidget;
@@ -458,24 +510,31 @@ void MainWindow::buildUi() {
     tabs_->setStyleSheet("QTabBar::tab { padding: 6px 16px; margin-right: 2px; }"
                          "QTabBar::tab:selected { background: #7a2fc9; color: white; }");
     tabs_->setToolTip("The outputs of the last render and any comparison images; PgUp / PgDown step through them at the same zoom.");
-    // Compare and Retouch, centred above the view: the same as Compare > Two-up viewer, and the
-    // viewer with retouching switched on
+    // Compare, Retouch and Save as, centred above the view: what is done with a finished render. Compare is
+    // Compare > Compare window, Retouch the same window with retouching switched on, Save as is File > Save as
     QWidget* topRow = new QWidget;
     QHBoxLayout* tl = new QHBoxLayout(topRow);
     tl->setContentsMargins(0, 4, 0, 4);
     tl->setSpacing(2);
     tl->addStretch(1);
     for (auto [label, tip, slot] : {std::tuple<const char*, const char*, void (MainWindow::*)()>{
-                                        "Compare", "Two images side by side with one pan and zoom (Ctrl+2)", &MainWindow::twoUp},
-                                    {"Retouch", "Paint one image into another in the compare window (R there)", &MainWindow::retouch}}) {
+                                        "Compare", "Two to four images side by side with one pan and zoom (Ctrl+2)", &MainWindow::twoUp},
+                                    {"Retouch", "Paint one image into another in the compare window (R there)", &MainWindow::retouch},
+                                    {"Save as…", "Save the image on screen: 16-bit TIFF, JPEG or PNG (Ctrl+S)", &MainWindow::saveCurrent}}) {
         QToolButton* b = new QToolButton;
         b->setText(label);
         b->setToolTip(tip);
         b->setToolButtonStyle(Qt::ToolButtonTextOnly);
         b->setStyleSheet("QToolButton { padding: 5px 18px; border: 1px solid #7a2fc9; border-radius: 4px; }"
-                         "QToolButton:hover { background: #7a2fc9; color: white; }");
+                         "QToolButton:hover { background: #7a2fc9; color: white; }"
+                         "QToolButton:disabled { border-color: #5a5a5a; color: #808080; }");
         connect(b, &QToolButton::clicked, this, slot);
         tl->addWidget(b);
+        if (slot == &MainWindow::saveCurrent) {
+            saveBtn_ = b;
+            saveBtn_->setObjectName("saveButton");
+            saveBtn_->setEnabled(false);
+        }
     }
     tl->addStretch(1);
     cl->addWidget(topRow);
@@ -560,22 +619,22 @@ void MainWindow::buildUi() {
     fbl->addWidget(head);
     fbl->addWidget(frameList_, 1);
     connect(allFrames_, &QCheckBox::clicked, this, [this] {
-        if (worker_.running()) { statusBar()->showMessage("A render is running; the list changes when it has finished.", 4000); syncAllFramesBox(); return; }
+        if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); syncAllFramesBox(); return; }
         // the box has already moved on from the state it showed; decide from the rows themselves
         int ticked = 0, total = 0;
         for (int r = 0; r < frameList_->count(); ++r) {
             QListWidgetItem* o = frameList_->item(r);
-            if (o->data(Qt::UserRole).toInt() < 0) continue;
+            if (o->data(Qt::UserRole).toInt() < 0 || o->data(kDustRowRole).toBool()) continue;
             ++total;
             if (o->checkState() == Qt::Checked) ++ticked;
         }
         const Qt::CheckState to = ticked == total && total > 0 ? Qt::Unchecked : Qt::Checked;
         for (int r = 0; r < frameList_->count(); ++r) {
             QListWidgetItem* o = frameList_->item(r);
-            if (o->data(Qt::UserRole).toInt() >= 0) o->setCheckState(to);
+            if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) o->setCheckState(to);
         }
         syncAllFramesBox();
-        statusBar()->showMessage(to == Qt::Checked ? "Every frame is in the next render." : "Every frame unticked; tick the ones to stack.", 4000);
+        note(to == Qt::Checked ? "Every frame is in the next render." : "Every frame unticked; tick the ones to stack.", 4000);
     });
     connect(frameList_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { syncAllFramesBox(); });
     framesDock_->setWidget(framesBox);
@@ -647,7 +706,7 @@ void MainWindow::buildUi() {
     liveRes_->setToolTip("Resolution of the live view while rendering, as a fraction of the output. Full renders only the part of the\n"
                          "frame the view shows, at the screen's resolution: a quarter-resolution frame at Fit, a full-resolution crop at\n"
                          "1:1, about 2 Mpx either way, so it sweeps as smoothly as High. Every image copied off a GPU costs its uploads\n"
-                         "about 3 ms, so views are limited to 30 a second. Off shows only the finished outputs.");
+                         "about 3 ms, so views are limited to about 60 a second. Off shows only the finished outputs.");
     fl->addRow("Live view", liveRes_);
     // the warp's resampling filter
     interp_ = new QComboBox;
@@ -700,14 +759,37 @@ void MainWindow::buildUi() {
                          "Larger: a strong edge takes more of what is beside it; small features near it lose their depth.\n"
                          "Smaller: the reverse. 0 = off (default).");
     fl->addRow("Radius (B)", bradius_);
-    fov_ = new QDoubleSpinBox;
+    fov_ = new FovSpin;
     fov_->setRange(0, 1000);
-    fov_->setDecimals(2);   // two decimals; the report keeps four
+    fov_->setDecimals(4);
     fov_->setSingleStep(0.01);
     fov_->setSuffix(" mm");
     fov_->setSpecialValueText("unknown");
-    fov_->setToolTip("Horizontal field of view of one frame; gives the report its µm/px.");
-    fl->addRow("Field of view", fov_);
+    fov_->setToolTip("Width of one whole frame on the specimen, in mm. It gives the scale bar, the measured lengths and the report's µm/px.\n"
+                     "Kept for each folder: a folder opened for the first time starts at unknown.");
+    {   // the field, and beside it the value last used while this folder's is unknown: one click sets it
+        QWidget* row = new QWidget;
+        QHBoxLayout* rl = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        rl->setSpacing(4);
+        fovLast_ = new QToolButton;
+        fovLast_->setToolTip("Use the field of view last set (in another folder) for this folder too.");
+        fovLast_->hide();
+        connect(fovLast_, &QToolButton::clicked, this, [this] { if (lastFov_ > 0) fov_->setValue(lastFov_); });
+        rl->addWidget(fov_, 1);
+        rl->addWidget(fovLast_);
+        fl->addRow("Field of view", row);
+    }
+    // a value set by hand (or with the button) is this folder's from now on, and the one offered to the next folder
+    connect(fov_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        if (!folder_.isEmpty()) {
+            QSettings s = appSettings();
+            if (v > 0) s.setValue("fovByFolder/" + fovKey(folder_), v);
+            else s.remove("fovByFolder/" + fovKey(folder_));
+        }
+        if (v > 0) lastFov_ = v;
+        updateFovLast();
+    });
     outDir_ = new QLineEdit;
     outDir_->setPlaceholderText("<folder>_stacker");
     outDir_->setToolTip("Where the TIFFs and report.json are written after a render.");
@@ -804,11 +886,12 @@ void MainWindow::buildUi() {
     refineR_->setToolTip("How many frames from the coarse depth the fine focus may look, either way.\n"
                          "Larger: a narrower blurred band beside crystals; may draw arcs around them or look through clear crystals.\n"
                          "Smaller: fewer arcs, a wider band. Default 12. 0 = no fine focus. auto = a fifth of the stack (12 to 60).");
-    al->addRow("Refine range", refineR_);
+    // ("Fine focus", as the sweep and the progress line call it: "Refine" is the compare window's tool for regions)
+    al->addRow("Fine focus range", refineR_);
     refineFmPx_ = dspin(1, 40, 0.5, 9, 1, " px", "The area the fine focus judges sharpness over, in sensor pixels.\n"
                                                   "Larger: smoother, less noise; fine detail follows its surroundings.\n"
                                                   "Smaller: fine detail is followed closer; more noise. Default 9.");
-    al->addRow("Refine window", refineFmPx_);
+    al->addRow("Fine focus window", refineFmPx_);
     softPx_ = dspin(0.5, 30, 0.5, 5, 1, " px", "Width of the blend where neighbouring pixels of B come from different frames, in sensor pixels.\n"
                                                 "Larger: softer transitions. Smaller: crisper; the edge of a halo shows as a line. Default 5.");
     al->addRow("Edge fade", softPx_);
@@ -871,7 +954,7 @@ void MainWindow::buildUi() {
     pfl->addRow("Pairs in flight", pairThreads_);
     cacheFrames_ = new QCheckBox("Keep the frames resident in host memory");
     cacheFrames_->setChecked(true);
-    cacheFrames_->setToolTip("Frames are read once, while the folder's thumbnails load, and kept pinned (up to about half the machine's RAM) for\n"
+    cacheFrames_->setToolTip("Frames are read once, while the folder's thumbnails load, and kept pinned (within what is free, and at most 60 % of the machine's RAM) for\n"
                              "every pass and the next render of the same folder; a render starts at the alignment and the GPUs pull the frames at\n"
                              "PCIe speed instead of the disk's. A frame changed on disk is read again. Untick to read from disk every pass.");
     pfl->addRow("", cacheFrames_);
@@ -887,6 +970,9 @@ void MainWindow::buildUi() {
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);   // a narrow dock scrolls instead of clipping the spin boxes
     params->setWidget(scroll);
+    guardWheel(pw);           // the settings in the panel, and those that Preferences shows
+    guardWheel(perfGroup_);
+    for (QWidget* w : {(QWidget*)interp_, (QWidget*)softCutoff_}) { w->setFocusPolicy(Qt::StrongFocus); w->installEventFilter(new WheelGuard(w)); }
     params->setMinimumWidth(380);   // the form's fields collapsed to nothing when the window was made small
     addDockWidget(Qt::RightDockWidgetArea, params);
 
@@ -962,7 +1048,11 @@ void MainWindow::loadSettings() {
     smoothing_->setValue(s.value("smoothing", 2.0).toDouble());
     cradius_->setValue(s.value("cradius", 32.0).toDouble());
     bradius_->setValue(s.value("bradius", 0.0).toDouble());
-    fov_->setValue(s.value("fov", 0.0).toDouble());
+    // the field of view is kept per folder (fovByFolder); this is the value last set, offered to a folder that has none
+    lastFov_ = s.value("fov", 0.0).toDouble();
+    existingMode_ = s.value("existing", "ask").toString();
+    if (existingMode_ != "replace" && existingMode_ != "keep") existingMode_ = "ask";
+    updateFovLast();
     dustPath_ = s.value("dustMap").toString();   // read at the first render (a second or two), not at every start
     if (!dustPath_.isEmpty() && !QFileInfo::exists(dustPath_)) dustPath_.clear();
     dustDarker_ = std::clamp((float)s.value("dustDarker", 0.03).toDouble(), 0.01f, 0.10f);
@@ -1006,7 +1096,8 @@ void MainWindow::saveSettings() {
     s.setValue("smoothing", smoothing_->value());
     s.setValue("cradius", cradius_->value());
     s.setValue("bradius", bradius_->value());
-    s.setValue("fov", fov_->value());
+    s.setValue("fov", lastFov_);
+    s.setValue("existing", existingMode_);
     s.setValue("dustMap", dustPath_);
     s.setValue("dustDarker", (double)dustDarker_);
     s.setValue("dustMargin", dustMargin_);
@@ -1040,7 +1131,7 @@ void MainWindow::resetSettings() {
     depthRes_->setCurrentIndex(0);
     refineR_->setValue(12); refineFmPx_->setValue(9); softPx_->setValue(5);
     perfToUi(PerfSettings());
-    statusBar()->showMessage("Settings reset to the defaults.", 4000);
+    note("Settings reset to the defaults.", 4000);
 }
 
 void MainWindow::updateRecent() {
@@ -1111,7 +1202,8 @@ void MainWindow::depthHover(int x, int y) {
     const auto& R = result_->result;
     const int radius = depthStyle_.radiusAt(view_->zoom());   // the Within setting, or about 8 screen pixels
     const QString text = depthFrameText(R.depth.data(), R.w, R.h, result_->align.paths, x, y, radius);
-    statusBar()->showMessage(QString("%1 — x %2, y %3: %4").arg(current_).arg(x).arg(y).arg(QString(text).replace('\n', "; ")));
+    // (not over a message that was just put there to be read: the readout came back with every move of the mouse)
+    if (!noteHeld()) statusBar()->showMessage(QString("%1 — x %2, y %3: %4").arg(current_).arg(x).arg(y).arg(QString(text).replace('\n', "; ")));
     const bool onDepth = current_ == "depth";
     view_->setCursorNote(onDepth && depthStyle_.popup ? text : QString());   // drawn by the view beside the cursor
     const int K = (int)result_->align.paths.size();
@@ -1135,7 +1227,7 @@ void MainWindow::lockDepthFrame(int k) {
     if (current_ != "depth") return;
     if (k < 0) {
         view_->setLabel("depth");
-        statusBar()->showMessage("Layer let go: the frame under the cursor is marked again.", 5000);
+        note("Layer let go: the frame under the cursor is marked again.", 5000);
         return;
     }
     const int K = (int)result_->align.paths.size();
@@ -1161,7 +1253,7 @@ void MainWindow::stepDepthFrame(int delta) {
     int n = k;
     for (int i = k + (delta > 0 ? 1 : -1); i >= 0 && i < K; i += delta > 0 ? 1 : -1) if (depthHas_[i]) { n = i; break; }
     if (n < 0 || n >= K) return;
-    if (n == k && lockedFrame_ >= 0) { statusBar()->showMessage(delta > 0 ? "This is the last layer the depth map uses." : "This is the first layer the depth map uses.", 4000); return; }
+    if (n == k && lockedFrame_ >= 0) { note(delta > 0 ? "This is the last layer the depth map uses." : "This is the first layer the depth map uses.", 4000); return; }
     lockDepthFrame(n);
 }
 
@@ -1210,7 +1302,7 @@ void MainWindow::setTheme(const QString& theme) {
     theme_ = theme;
     applyTheme(theme);
     appSettings().setValue("ui/theme", theme);
-    if (theme == "system") statusBar()->showMessage("The system style applies fully after a restart.", 6000);
+    if (theme == "system") note("The system style applies fully after a restart.", 6000);
 }
 
 PerfSettings MainWindow::perfFromUi() const {
@@ -1282,13 +1374,151 @@ void MainWindow::chooseFolder() {
     openFiles(fns);
 }
 
+// The dust map in use, when it is a file of the open folder, is listed like a frame but is not one: its row is grey
+// and unticked, cannot be ticked, and no job takes it. (It stayed a ticked frame until the folder was opened again.)
+// Dropping the map, or choosing another, makes the row a frame again.
+void MainWindow::syncDustRow() {
+    const QString dust = dustPath_.isEmpty() ? QString() : QFileInfo(dustPath_).absoluteFilePath();
+    for (int r = 0; r < frameList_->count(); ++r) {
+        QListWidgetItem* it = frameList_->item(r);
+        const int idx = it->data(Qt::UserRole).toInt();
+        if (idx < 0 || idx >= frames_.size()) continue;
+        const bool is = !dust.isEmpty() && QFileInfo(frames_[idx]).absoluteFilePath().compare(dust, Qt::CaseInsensitive) == 0;
+        if (is == it->data(kDustRowRole).toBool()) continue;
+        it->setData(kDustRowRole, is);
+        it->setCheckState(is ? Qt::Unchecked : Qt::Checked);
+        it->setFlags(is ? it->flags() & ~Qt::ItemIsUserCheckable : it->flags() | Qt::ItemIsUserCheckable);
+        it->setForeground(is ? QBrush(Qt::gray) : QBrush());
+        it->setToolTip(is ? "The dust map in use: a photograph of a white background, not a frame. It is left out of the stack."
+                          : "Untick to leave this frame out of the render. Wobble numbers appear here after a render.");
+    }
+    syncAllFramesBox();
+}
+
+// The engine writes each output under its own name (B.tif, C.tif) into the output folder, so a render replaces the
+// files of the render before it: a half-resolution try replaced a finished full one that way. Asked before the render
+// starts, with the choice to keep the earlier files (the engine renames each with its own time just before it writes
+// the new one, so a render that is cancelled or fails changes nothing). The answer can be made the rule.
+bool MainWindow::confirmExisting(stackcore::JobOptions& jo) {
+    const QString dir = outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text();
+    QStringList there;
+    QDateTime newest;
+    for (const auto& o : jo.stack.outputs) {
+        const QFileInfo f(QDir(dir).filePath(QString::fromStdString(o) + ".tif"));
+        if (!f.exists()) continue;
+        there << f.fileName();
+        if (!newest.isValid() || f.lastModified() > newest) newest = f.lastModified();
+    }
+    if (there.isEmpty()) return true;
+    QString mode = existingMode_;
+    if (mode == "ask" && batchRunning_) mode = "keep";   // no question in a batch, and nothing is lost
+    if (mode == "ask") {
+        const QString names = there.size() > 3 ? there.mid(0, 3).join(", ") + QString(" and %1 more").arg(there.size() - 3)
+                                               : there.size() == 2 ? there.join(" and ") : there.join(", ");
+        QMessageBox box(QMessageBox::Question, "xLamina",
+                        QString("The output folder already holds %1 from an earlier render (%2).\n\nThis render writes %3 when it is done.")
+                            .arg(names, newest.toString("d MMM yyyy, HH:mm"), there.size() == 1 ? "a file of the same name" : "files of the same names"),
+                        QMessageBox::Cancel, this);
+        box.setInformativeText(QDir::toNativeSeparators(dir));
+        QPushButton* keep = box.addButton("Keep the earlier ones", QMessageBox::AcceptRole);
+        QPushButton* replace = box.addButton("Replace them", QMessageBox::DestructiveRole);
+        keep->setToolTip("Each earlier file is renamed with its own time (B_2026-11-28_09-45-12.tif) before the new one is written.");
+        QCheckBox* always = new QCheckBox("Do the same from now on, without asking (File > Preferences > General changes it back)");
+        box.setCheckBox(always);
+        box.setDefaultButton(keep);
+        box.exec();
+        if (box.clickedButton() == keep) mode = "keep";
+        else if (box.clickedButton() == replace) mode = "replace";
+        else return false;
+        if (always->isChecked()) {
+            existingMode_ = mode;
+            appSettings().setValue("render/existing", mode);
+            if (existingBox_) { QSignalBlocker b(existingBox_); existingBox_->setCurrentIndex(std::max(0, existingBox_->findData(mode))); }
+        }
+    }
+    jo.stack.keep_existing = mode == "keep";
+    return true;
+}
+
+// ----------------------------------------------------------------------------- the field of view, per folder
+
+// the folder's key in the settings: a hash of its path, so the settings file (which Help > Report a problem sends)
+// names no folder
+QString MainWindow::fovKey(const QString& folder) {
+    const QString p = QDir::cleanPath(QFileInfo(folder).absoluteFilePath()).toLower();
+    return QString::fromLatin1(QCryptographicHash::hash(p.toUtf8(), QCryptographicHash::Sha1).toHex().left(20));
+}
+
+// The folder that was just opened: its own field of view, or unknown. In a batch a folder without one of its own
+// takes the panel's value as it stands (the batch renders with the panel's settings).
+void MainWindow::loadFolderFov() {
+    const double v = appSettings().value("fovByFolder/" + fovKey(folder_), 0.0).toDouble();
+    if (v <= 0 && batchRunning_) return;
+    {
+        QSignalBlocker b(fov_);   // (not a value set by hand: nothing to store)
+        fov_->setValue(v);
+    }
+    applyViewScale();
+    updateFovLast();
+}
+
+void MainWindow::updateFovLast() {
+    if (!fovLast_) return;
+    const bool offer = fov_->value() <= 0 && lastFov_ > 0;
+    if (offer) fovLast_->setText(QString("Last: %1 mm").arg(fov_->textFromValue(lastFov_)));
+    fovLast_->setVisible(offer);
+}
+
+// ----------------------------------------------------------------------------- opening a stack
+
+// The measured lines are kept as fractions of the image on show. An output is a crop of the frame, so the same
+// fractions are another place and another length there: when the pane goes from one to the other the lines are moved
+// to the same places of the specimen. An empty rectangle = not known (a comparison image of another size): no move.
+void MainWindow::setMeasureSpace(const QRectF& s) {
+    if (s.isEmpty() || s == measureSpace_) return;
+    if (!measureSpace_.isEmpty() && view_->measureCount() > 0) {
+        const QRectF a = measureSpace_;
+        auto move = [&](QPointF p) { return QPointF((a.x() + p.x() * a.width() - s.x()) / s.width(), (a.y() + p.y() * a.height() - s.y()) / s.height()); };
+        std::vector<QLineF> lines;
+        for (const QLineF& l : view_->measures()) lines.push_back(QLineF(move(l.p1()), move(l.p2())));
+        view_->setMeasures(lines);
+    }
+    measureSpace_ = s;
+}
+
+// Another stack takes the place of this one: the render (when it is in no file), retouching under way and the
+// list's ticks and order go with it. Asked only when one of those would be lost.
+bool MainWindow::confirmLeaveStack() {
+    if (batchRunning_ || folder_.isEmpty()) return true;
+    QStringList lost;
+    if (result_ && result_->rc == 0 && !result_->result.names.empty() && !QFileInfo::exists(QDir(result_->outDir).filePath(QString::fromStdString(result_->result.names.front()) + ".tif")))
+        lost << "the render on screen, which is in no file (Save as keeps it)";
+    if (twoUp_ && twoUp_->hasUnsavedRetouch()) lost << "the retouching in the compare window, which is not saved";
+    int unticked = 0, moved = 0, last = -1;
+    for (int r = 0; r < frameList_->count(); ++r) {
+        QListWidgetItem* it = frameList_->item(r);
+        const int idx = it->data(Qt::UserRole).toInt();
+        if (idx < 0 || it->data(kDustRowRole).toBool()) continue;
+        if (it->checkState() != Qt::Checked) ++unticked;
+        if (idx <= last) ++moved;   // out of the folder's order, or listed a second time
+        last = std::max(last, idx);
+    }
+    if (unticked || moved) lost << QString("the list as you set it up (%1)").arg(unticked && moved ? QString("%1 frames unticked, the order changed").arg(unticked)
+                                                                               : unticked ? QString("%1 frame%2 unticked").arg(unticked).arg(unticked == 1 ? "" : "s")
+                                                                                          : QString("the order changed"));
+    if (lost.isEmpty()) return true;
+    QMessageBox box(QMessageBox::Question, "xLamina", "Opening another stack closes this one. What is lost:\n\n  • " + lost.join("\n  • "), QMessageBox::Cancel, this);
+    QPushButton* go = box.addButton("Open the other stack", QMessageBox::AcceptRole);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    return box.clickedButton() == go;
+}
+
 void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     if (worker_.running()) {   // the running job refers to the list's rows (jobItems_, liveItem_, markedItem_)
-        statusBar()->showMessage("A render is running; open the folder when it has finished.", 4000);
+        note("A render is running; open the folder when it has finished.", 4000);
         return;
     }
-    view_->clearMeasures();   // lines drawn on another stack's image
-    outFovFrac_ = 0;
     QDir d(dir);
     QStringList files = frameFilesIn(dir);   // TIFF, JPEG (raw too in a build with LibRaw)
     if (!only.isEmpty()) {   // chosen files: the stack is these, the rest of the folder is not listed
@@ -1319,14 +1549,62 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
         if (box.clickedButton() == pick) {
             const QStringList fns = QFileDialog::getOpenFileNames(this, "The frames of the stack (select several)", dir, "Frames (*.tif *.tiff *.jpg *.jpeg);;All files (*)");
             if (fns.size() > 1) openFiles(fns);
-            else if (fns.size() == 1) statusBar()->showMessage("A stack needs at least 2 files: select several (Shift or Ctrl + click).", 8000);
+            else if (fns.size() == 1) note("A stack needs at least 2 files: select several (Shift or Ctrl + click).", 8000);
             return;
         }
         if (box.clickedButton() != all) return;
     }
+    // The new folder is looked at before anything of the open one is let go: a folder that holds no stack, or a "no"
+    // to the question below, leaves the list, the render and the measured lines as they were.
+    // the stack is the files of the most common size; other files in the folder are listed greyed out. Between
+    // two sizes with as many files each (raw files beside their exports) the developed files win: see run_align
+    QMap<QPair<unsigned, unsigned>, int> sizes;
+    QList<TiffInfo> infos;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    for (const QString& f : files) {
+        infos << tiff_probe(d.filePath(f).toStdWString());
+        if (infos.last().ok()) sizes[{infos.last().width, infos.last().height}] += infos.last().raw ? 2 : 3;
+    }
+    QApplication::restoreOverrideCursor();
+    QPair<unsigned, unsigned> best{0, 0};
+    int bestn = 0;
+    for (auto it = sizes.begin(); it != sizes.end(); ++it) if (it.value() > bestn) { best = it.key(); bestn = it.value(); }
+    // the dust map is a photograph of a white background, not a frame: a file named as one (the one in use is
+    // listed as a frame of the folder and kept out of the stack: syncDustRow)
+    auto dustByName = [](const QString& file) {
+        const QString lower = file.toLower();
+        return lower.contains("dust map") || lower.contains("dustmap") || lower.contains("dust_map") || lower.contains("dust-map");
+    };
+    int usable = 0;
+    for (int i = 0; i < files.size(); ++i) usable += !dustByName(files[i]) && infos[i].ok() && infos[i].width == best.first && infos[i].height == best.second;
+    // nothing usable: say why (the reason was only in each grey row's tooltip, under "0 frames of 0 x 0. Press Render.")
+    if (usable < 2) {
+        QMap<QString, int> why;
+        QString example;
+        for (int i = 0; i < files.size(); ++i)
+            if (!infos[i].ok()) { ++why[QString::fromStdString(infos[i].error)]; if (example.isEmpty()) example = files[i]; }
+        QString top;
+        int topn = 0;
+        for (auto it = why.begin(); it != why.end(); ++it) if (it.value() > topn) { top = it.key(); topn = it.value(); }
+        const QString msg = topn ? QString("None of the %1 image files in this folder can be stacked.\n\n%2 of them: %3 (for example %4).\n\n"
+                                           "xLamina reads 8- or 16-bit RGB or grey TIFF (uncompressed, LZW or ZIP) and JPEG.")
+                                       .arg(files.size()).arg(topn).arg(top, example)
+                                 : QString("This folder holds no two images of the same size to stack.");
+        if (batchRunning_) batchSkip(topn ? top : QString("no two images of one size"));
+        else QMessageBox::warning(this, "xLamina", QDir::toNativeSeparators(dir) + "\n\n" + msg + (folder_.isEmpty() ? "" : "\n\nThe stack that was open stays open."));
+        return;
+    }
+    if (!confirmLeaveStack()) return;
+    // the compare window holds the render that is about to go: it closes (its own question about unsaved retouching
+    // was part of the one just answered)
+    if (twoUp_ && twoUp_->isVisible()) twoUp_->closeForNewStack();
+    view_->clearMeasures();   // lines drawn on another stack's image
+    measureSpace_ = QRectF();
+    outFovFrac_ = 0;
     thumbs_.stop();
     thumbsDone_.clear();
     folder_ = dir;
+    loadFolderFov();
     frames_.clear();
     frameTimes_.clear();
     jobItems_.clear();
@@ -1353,26 +1631,12 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     setBusy(false);
     colorSpace_ = QColorSpace();
     worker_.player()->setColorSpace(colorSpace_);
-    // the stack is the files of the most common size; other files in the folder are listed greyed out. Between
-    // two sizes with as many files each (raw files beside their exports) the developed files win: see run_align
-    QMap<QPair<unsigned, unsigned>, int> sizes;
-    QList<TiffInfo> infos;
-    for (const QString& f : files) {
-        infos << tiff_probe(d.filePath(f).toStdWString());
-        if (infos.last().ok()) sizes[{infos.last().width, infos.last().height}] += infos.last().raw ? 2 : 3;
-    }
-    QPair<unsigned, unsigned> best{0, 0};
-    int bestn = 0;
-    for (auto it = sizes.begin(); it != sizes.end(); ++it) if (it.value() > bestn) { best = it.key(); bestn = it.value(); }
     int skipped = 0;
     QPixmap blankPx(frameList_->iconSize());
     blankPx.fill(QColor(40, 40, 40));
     QIcon blank(blankPx);
     for (int i = 0; i < files.size(); ++i) {
-        // the dust map is a photograph of a white background, not a frame: the one in use, or a file named as one
-        const QString lower = files[i].toLower();
-        const bool isDust = (!dustPath_.isEmpty() && QFileInfo(d.filePath(files[i])).absoluteFilePath().compare(QFileInfo(dustPath_).absoluteFilePath(), Qt::CaseInsensitive) == 0) ||
-                            lower.contains("dust map") || lower.contains("dustmap") || lower.contains("dust_map") || lower.contains("dust-map");
+        const bool isDust = dustByName(files[i]);
         bool ok = !isDust && infos[i].ok() && infos[i].width == best.first && infos[i].height == best.second;
         QListWidgetItem* it = new QListWidgetItem(files[i]);
         it->setSizeHint(QSize(0, frameList_->iconSize().height() + 6));   // the same for every row (uniform sizes)
@@ -1400,27 +1664,9 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     outDir_->setText(QDir::toNativeSeparators(dir + "_stacker"));
     setWindowTitle(QString("xLamina %1 — %2").arg(XLAMINA_VERSION, QDir::toNativeSeparators(dir)));
     framesDock_->setWindowTitle(QString("Frames (%1)").arg(frames_.size()));
+    syncDustRow();   // the dust map in use, when it is one of these files: listed, never stacked
     syncAllFramesBox();
-    // nothing usable: say why (the reason was only in each grey row's tooltip, under "0 frames of 0 x 0. Press Render.")
-    if (frames_.size() < 2) {
-        QMap<QString, int> why;
-        QString example;
-        for (int i = 0; i < files.size(); ++i)
-            if (!infos[i].ok()) { ++why[QString::fromStdString(infos[i].error)]; if (example.isEmpty()) example = files[i]; }
-        QString top;
-        int topn = 0;
-        for (auto it = why.begin(); it != why.end(); ++it) if (it.value() > topn) { top = it.key(); topn = it.value(); }
-        const QString msg = topn ? QString("None of the %1 image files in this folder can be stacked.\n\n%2 of them: %3 (for example %4).\n\n"
-                                           "xLamina reads 8- or 16-bit RGB or grey TIFF (uncompressed, LZW or ZIP) and JPEG.")
-                                       .arg(files.size()).arg(topn).arg(top, example)
-                                 : QString("This folder holds no two images of the same size to stack.");
-        setStage("No frames to stack in this folder.");
-        statusBar()->showMessage("No frames to stack in " + QDir::toNativeSeparators(dir));
-        if (batchRunning_) batchSkip(topn ? top : QString("no two images of one size"));
-        else QMessageBox::warning(this, "xLamina", msg);
-        return;
-    }
-    QString note = QString("%1 frames of %2 x %3").arg(frames_.size()).arg(best.first).arg(best.second);
+    QString note =QString("%1 frames of %2 x %3").arg(frames_.size()).arg(best.first).arg(best.second);
     if (!only.isEmpty()) note += " (the files you chose; the rest of the folder is left out)";
     if (skipped) note += QString(" (%1 other file%2 left out: point at a grey row for the reason)").arg(skipped).arg(skipped > 1 ? "s" : "");
     if (colorSpace_.isValid()) note += QString(", %1").arg(colorSpace_.description().isEmpty() ? "ICC profile" : colorSpace_.description());
@@ -1540,7 +1786,7 @@ void MainWindow::frameMenu(const QPoint& pos) {
     } else {
         for (int r = 0; r < frameList_->count(); ++r) {
             QListWidgetItem* o = frameList_->item(r);
-            if (o->data(Qt::UserRole).toInt() < 0) continue;
+            if (o->data(Qt::UserRole).toInt() < 0 || o->data(kDustRowRole).toBool()) continue;
             if (chosen == tickAll) o->setCheckState(Qt::Checked);
             else if (chosen == untickAbove && r < row) o->setCheckState(Qt::Unchecked);
             else if (chosen == untickBelow && r > row) o->setCheckState(Qt::Unchecked);
@@ -1640,7 +1886,7 @@ void MainWindow::onLiveView(int k, QImage image, QRect win, QSize full) {
     // the count is the progress signal's (progressStatus_); the view only says which frame is on screen
     QString name = k >= 0 && k < frames_.size() ? QFileInfo(frames_[k]).fileName() : QString();
     view_->setLabel(name);   // (the pane kept the name of the frame it showed before the render, whatever frame went by)
-    statusBar()->showMessage(name.isEmpty() ? progressStatus_ : QString("%1 — on screen: %2").arg(progressStatus_, name));
+    if (!noteHeld()) statusBar()->showMessage(name.isEmpty() ? progressStatus_ : QString("%1 — on screen: %2").arg(progressStatus_, name));
 }
 
 void MainWindow::showFrame(int listRow) {
@@ -1660,7 +1906,7 @@ void MainWindow::showFrame(int listRow) {
 void MainWindow::onFullFrame(int index, QImage image) {
     if (index != 0 || pendingFrame_ < 0 || pendingFrame_ >= frames_.size() || worker_.running()) return;
     if (image.isNull()) {   // (the status bar stayed on "loading at full resolution…" for ever)
-        statusBar()->showMessage(QString("%1 could not be read (is the drive still connected? is the file complete?)").arg(QFileInfo(frames_[pendingFrame_]).fileName()), 10000);
+        note(QString("%1 could not be read (is the drive still connected? is the file complete?)").arg(QFileInfo(frames_[pendingFrame_]).fileName()), 10000);
         return;
     }
     current_ = "frame";
@@ -1673,6 +1919,7 @@ void MainWindow::onFullFrame(int index, QImage image) {
     highlightOn_ = false;
     view_->setImage(forDisplay(image), true);
     setViewScale(1.0);   // a source frame: the whole field of view
+    setMeasureSpace(QRectF(0, 0, 1, 1));
     view_->setLabel(QFileInfo(frames_[pendingFrame_]).fileName());
     statusBar()->showMessage(QString("%1 — %2 x %3 (full resolution)").arg(QFileInfo(frames_[pendingFrame_]).fileName()).arg(image.width()).arg(image.height()));
 }
@@ -1687,6 +1934,7 @@ void MainWindow::addComparison() {
     if (fn.isEmpty()) return;
     QString name = QFileInfo(fn).fileName();
     TiffInfo info = tiff_probe(fn.toStdWString());
+    comparePaths_[name] = fn;
     if (info.ok() && info.samples >= 3) {
         pendingCompare_ = name;
         statusBar()->showMessage(QString("%1 — loading…").arg(name));
@@ -1695,7 +1943,7 @@ void MainWindow::addComparison() {
     }
     QString why;
     QImage img = readImageViaWindows(fn, &why);   // decoded by Windows, not by a decoder shipped with the program
-    if (img.isNull()) { QMessageBox::warning(this, "xLamina", QString("Could not read %1:\n%2").arg(fn, why)); return; }
+    if (img.isNull()) { comparePaths_.remove(name); QMessageBox::warning(this, "xLamina", QString("Could not read %1:\n%2").arg(fn, why)); return; }
     compare_[name] = img;
     rebuildTabs();
     tabs_->setCurrentIndex(tabs_->count() - 1);
@@ -1718,21 +1966,30 @@ void MainWindow::twoUp() {
         for (int i = 0; i < kNumOutputs; ++i) twoUp_->setMethodHelp(kOutputs[i], kOutputHelp[i]);
         twoUp_->setMoreMethods(developer_);
     }
-    twoUp_->setRender(result_ && result_->rc == 0 ? result_ : nullptr, colorSpace_);   // Refine renders regions of its B again
-    if (result_ && result_->rc == 0) {
-        for (const auto& n : result_->result.names) {   // the written TIFF, when there is one, gives retouching its 16-bit data
-            QString name = QString::fromStdString(n), tif = QDir(result_->outDir).filePath(name + ".tif");
-            twoUp_->addImage(name, outputImage(name), "this render", QFileInfo::exists(tif) ? tif : QString());
-        }
-    }
-    for (auto it = compare_.begin(); it != compare_.end(); ++it) twoUp_->addImage(it.key(), it.value(), "comparison image");
-    twoUp_->setDepth(developer_ && hasDepth() ? result_ : nullptr, depthStyle_);   // the depth map, with the developer controls
-    twoUp_->setScaleBar(appSettings().value("ui/scaleBar", true).toBool());
-    applyViewScale();
+    feedCompare();
     twoUp_->show();
     twoUp_->raise();
     twoUp_->activateWindow();
     if (result_ && result_->rc == 0 && !current_.isEmpty() && current_ != "frame") twoUp_->select(0, current_);
+}
+
+// What this window holds goes to the compare window: the last render (its outputs, its depth map, its frames for
+// Refine and Frame here) and the comparison images. Called when the window is opened, and when a render finishes
+// while it is open: it then takes the new outputs at once, and keeps the earlier ones under their render's time.
+void MainWindow::feedCompare() {
+    if (!twoUp_) return;
+    twoUp_->setRender(result_ && result_->rc == 0 ? result_ : nullptr, colorSpace_);   // Refine renders regions of its outputs again
+    if (result_ && result_->rc == 0) {
+        for (const auto& n : result_->result.names) {   // (the file's name is for what Save result offers; the 16-bit data are the render's own)
+            const QString name = QString::fromStdString(n);
+            twoUp_->addOutput(name, outputImage(name), QDir(result_->outDir).filePath(name + ".tif"));
+        }
+    }
+    // a comparison image with its file: retouching reads the file's 16 bits and its colour profile
+    for (auto it = compare_.begin(); it != compare_.end(); ++it) twoUp_->addImage(it.key(), it.value(), "comparison image", comparePaths_.value(it.key()));
+    twoUp_->setDepth(developer_ && hasDepth() ? result_ : nullptr, depthStyle_);   // the depth map, with the developer controls
+    twoUp_->setScaleBar(appSettings().value("ui/scaleBar", true).toBool());
+    applyViewScale();
 }
 
 // the Retouch button above the view: the two-up viewer with retouching on (it needs an image in each pane)
@@ -1752,15 +2009,20 @@ void MainWindow::openSweep() {
 // a sweep from the panel's settings: the dialog picks what varies, the worker renders, onFinished opens the viewer
 void MainWindow::runSweep() {
     if (folder_.isEmpty()) { chooseFolder(); if (folder_.isEmpty()) return; }
-    if (worker_.running()) { statusBar()->showMessage("A render is running; start the sweep when it has finished.", 4000); return; }
-    if (bench_ && bench_->running()) { statusBar()->showMessage("The benchmark is running; stop it first.", 4000); return; }
+    if (worker_.running()) { note("A render is running; start the sweep when it has finished.", 4000); return; }
+    if (bench_ && bench_->running()) { note("The benchmark is running: stop it first.", 4000); return; }
     JobOptions jo;
     if (!buildJob(jo, false)) return;
-    if (jobItems_.size() < 2) { QMessageBox::information(this, "xLamina", "A stack needs at least 2 ticked frames."); return; }
+    if (builtItems_.size() < 2) { QMessageBox::information(this, "xLamina", "A stack needs at least 2 ticked frames."); return; }
     jo.stack.outputs = {"B"};
     jo.stack.diagnostics = false;
     QString base = outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text();
-    SweepDialog dlg(jo.stack, base + "_sweep", this);
+    SweepDialog::Timing took;   // the last render's times, when it was of these frames
+    if (result_ && result_->rc == 0 && result_->align.paths.size() == jo.align.paths.size()) {
+        const auto& R = result_->result;
+        took = {result_->align.seconds, R.pass1_seconds, R.depth_seconds + R.refine_seconds + R.compose_seconds + R.finalize_seconds + R.write_seconds};
+    }
+    SweepDialog dlg(jo.stack, base + "_sweep", took, this);
     if (dlg.exec() != QDialog::Accepted) return;
     std::vector<SweepVariant> vars = dlg.variants();
     if (vars.empty()) return;
@@ -1776,7 +2038,7 @@ void MainWindow::testSweep(bool afterRender) {
         if (worker_.running() || folder_.isEmpty() || (afterRender && !result_)) return;
         t->stop();
         JobOptions jo;
-        if (!buildJob(jo, false) || jobItems_.size() < 2) { DiagLog::write("sweep test: no stack to sweep"); close(); return; }
+        if (!buildJob(jo, false) || builtItems_.size() < 2) { DiagLog::write("sweep test: no stack to sweep"); close(); return; }
         jo.stack.outputs = {"B"};
         jo.stack.diagnostics = false;
         std::vector<SweepVariant> vars(2);
@@ -1800,6 +2062,17 @@ void MainWindow::testSweep(bool afterRender) {
     t->start(500);
 }
 
+QString MainWindow::testStage() const {
+    int ticked = 0, grey = 0;
+    for (int r = 0; r < frameList_->count(); ++r) {
+        ticked += frameList_->item(r)->checkState() == Qt::Checked;
+        grey += frameList_->item(r)->foreground().color() == QColor(Qt::gray);
+    }
+    return QString("%1 | status \"%2\" | %3 of %4 rows ticked, %5 grey | fov %6 (last %7) | tag %8 | %9")
+        .arg(stage_->text(), statusBar()->currentMessage()).arg(ticked).arg(frameList_->count()).arg(grey).arg(fov_->value()).arg(lastFov_)
+        .arg(result_ ? result_->settingsTag : QString("-"), geometry_->text().section('\n', 0, 0));
+}
+
 // Developer aid (--zoom-test Z): the main view at zoom Z a few seconds into each job, for a look at the live view
 // of a part of the frame.
 void MainWindow::testZoom(double z) {
@@ -1813,6 +2086,7 @@ void MainWindow::testZoom(double z) {
 }
 
 void MainWindow::startSweep(const JobOptions& jo, const std::vector<SweepVariant>& vars, const QString& outDir) {
+    jobItems_ = builtItems_;   // the live view's frames are the sweep's rows (the last render's file tag stays its own)
     if (!jo.stack.cache_frames) worker_.releaseCache();
     thumbs_.stop();   // resumed in onFinished
     log_->clear();
@@ -1854,13 +2128,9 @@ void MainWindow::makeComposite(std::shared_ptr<CompositeJobData> job) {
     if (worker_.running()) why = "A render is running; make the composite when it has finished.";
     else if (bench_ && bench_->running()) why = "The benchmark is running; stop it first.";
     if (!why.isEmpty()) { twoUp_->compositeFailedToStart(why); return; }
-    // the panel's settings; the render's own rows and file tag stay as they are (buildJob sets them for a render)
-    const auto keepItems = jobItems_;
-    const QString keepTag = jobTag_;
+    // the panel's settings; the render's own rows and file tag stay as they are (they change when a render starts)
     JobOptions jo;
     buildJob(jo, false);
-    jobItems_ = keepItems;
-    jobTag_ = keepTag;
     if (!job->outputs.isEmpty()) {   // the methods ticked beside the button, not the Render panel's outputs
         jo.stack.outputs.clear();
         for (const QString& o : job->outputs) jo.stack.outputs.push_back(o.toStdString());
@@ -1945,7 +2215,35 @@ void MainWindow::testRegions(const QString& spec, const QString& dir) {
                     log(QString("saved %1: %2").arg(f[1]).arg(twoUp_->saveResultTo(QDir(dir).filePath(f[1]))));
                     continue;
                 }
-                if (f.size() == 1 && f[0] == "undo") { twoUp_->testUndo(); log("undo"); continue; }
+                if (f.size() == 1 && f[0] == "undo") { twoUp_->testUndo(); log("undo: " + twoUp_->testState()); continue; }
+                if (f.size() == 1 && f[0] == "st") { log("state: " + twoUp_->testState()); continue; }   // the retouch as it stands: a hash of the result, the strokes, the layers
+                if (f.size() == 5 && f[0] == "q") {   // "q,x0,y0,x1,y1": a brush stroke, nothing saved
+                    twoUp_->testStroke(QPointF(f[1].toDouble(), f[2].toDouble()), QPointF(f[3].toDouble(), f[4].toDouble()));
+                    log("stroke: " + twoUp_->testState());
+                    continue;
+                }
+                if (f.size() == 1 && f[0] == "reset") { twoUp_->testReset(); log("reset: " + twoUp_->testState()); continue; }   // (its question is answered by --auto-boxes)
+                if (f.size() == 1 && f[0] == "off") { twoUp_->setRetouch(false); log("retouch off: " + twoUp_->testState()); continue; }
+                if (f.size() == 1 && f[0] == "end") { QTimer::singleShot(300, this, &QWidget::close); return; }
+                if (f.size() == 1 && f[0] == "list") { log("list: " + twoUp_->testList()); continue; }   // the compare window's rows and what its panes show
+                if (f.size() == 1 && f[0] == "again") {   // Render pressed again with the compare window open; its list when that render is done, then the end
+                    render();
+                    QTimer* again = new QTimer(this);
+                    connect(again, &QTimer::timeout, this, [this, again, log] {
+                        if (worker_.running()) return;
+                        again->stop();
+                        QTimer::singleShot(500, this, [this, log] {
+                            log("after the second render: " + twoUp_->testList());
+                            log("retouch: " + twoUp_->testState());
+                            log("tool: " + twoUp_->testTool(1));
+                            twoUp_->setRetouch(false);
+                            log("list, retouch off: " + twoUp_->testList());
+                            QTimer::singleShot(300, this, &QWidget::close);
+                        });
+                    });
+                    again->start(300);
+                    return;
+                }
                 if (f.size() == 2 && f[0] == "sel") { twoUp_->select(1, f[1]); log("select right: " + twoUp_->testActive(1)); continue; }   // "sel,NAME": NAME in the right pane, whatever the mode
                 if (f.size() == 3 && f[0] == "cur") { twoUp_->testCursor(f[1].toDouble(), f[2].toDouble()); continue; }   // "cur,fx,fy": the cursor over the left pane
                 if (f.size() == 2 && f[0] == "pick") { log("pick left: " + twoUp_->testPickLeft(f[1])); continue; }   // "pick,NAME": NAME picked for the left pane
@@ -2112,12 +2410,12 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
     jo = JobOptions();
     jo.align.dir = folder_.toStdWString();
     // the ticked frames, in list order (the list may have been reordered, and a frame may appear more than once)
-    jobItems_.clear();
+    builtItems_.clear();
     for (int r = 0; r < frameList_->count(); ++r) {
         QListWidgetItem* it = frameList_->item(r);
         int idx = it->data(Qt::UserRole).toInt();
-        if (idx >= 0 && it->checkState() == Qt::Checked) {
-            jobItems_ << it;
+        if (idx >= 0 && it->checkState() == Qt::Checked && !it->data(kDustRowRole).toBool()) {
+            builtItems_ << it;
             jo.align.paths.push_back(frames_[idx].toStdWString());
         }
     }
@@ -2133,10 +2431,11 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
     jo.stack.po.c_radius_px = cradius_->value();
     jo.stack.po.b_radius_px = bradius_->value();
     // the settings that name the saved files: interpolation, smoothing, C and B radii
-    jobTag_ = QString("%1_s%2_c%3_b%4").arg(interp_->currentText().toLower().remove(' ')).arg(smoothing_->value(), 0, 'g', 2)
-                  .arg((int)cradius_->value()).arg((int)bradius_->value());
-    if (fixRs_->isChecked()) jobTag_ += "_rs";             // the rolling-shutter corrections (FINDINGS 51) tell renders apart
-    if (fixBanding_->isChecked()) jobTag_ += "_band";
+    builtTag_ = QString("%1_s%2_c%3_b%4").arg(interp_->currentText().toLower().remove(' ')).arg(smoothing_->value(), 0, 'g', 2)
+                    .arg((int)cradius_->value()).arg((int)bradius_->value());
+    if (jo.stack.po.g.scale < 1.0) builtTag_ += "_half";   // a half-resolution render is not taken for the full one by its name
+    if (fixRs_->isChecked()) builtTag_ += "_rs";           // the rolling-shutter corrections (FINDINGS 51) tell renders apart
+    if (fixBanding_->isChecked()) builtTag_ += "_band";
     if (advanced_->isChecked()) {
         jo.stack.po.depth_fraction = depthRes_->currentData().toDouble();
         jo.stack.po.radius_px = focusRadius_->value();
@@ -2155,13 +2454,13 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
     // the dust map: one named in the settings is read at the first render that wants it
     if (!dust_ && !dustPath_.isEmpty() && QFileInfo::exists(dustPath_)) setDustMap(dustPath_, true);
     jo.dust = dust_;
-    if (dust_) jobTag_ += "_dust";
+    if (dust_) builtTag_ += "_dust";
     jo.stack.outputs = selectedOutputs();
     jo.stack.diagnostics = false;   // no depth.f32 and friends in the output folder
     jo.out = outDir_->text().isEmpty() ? std::string() : outDir_->text().toStdString();
     perfFromUi().apply(jo);
     if (interactive) {
-        if (jobItems_.size() < 2) { QMessageBox::information(this, "xLamina", "A stack needs at least 2 ticked frames."); return false; }
+        if (builtItems_.size() < 2) { QMessageBox::information(this, "xLamina", "A stack needs at least 2 ticked frames."); return false; }
         if (jo.stack.outputs.empty()) { QMessageBox::information(this, "xLamina", "Choose at least one output."); return false; }
     }
     return true;
@@ -2170,9 +2469,17 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
 void MainWindow::render() {
     if (folder_.isEmpty()) { chooseFolder(); if (folder_.isEmpty()) return; }
     if (worker_.running()) return;
-    if (bench_ && bench_->running()) { statusBar()->showMessage("The benchmark is running; stop it first.", 4000); return; }
+    if (bench_ && bench_->running()) { note("The benchmark is running: stop it first.", 4000); return; }
     JobOptions jo;
     if (!buildJob(jo, true)) return;
+    // the frames' folder is gone (a drive unplugged, a folder renamed): said as that. The output folder beside it
+    // could not be made either, and the failure blamed the output folder.
+    if (!QDir(folder_).exists()) {
+        setStage("Cannot render: the folder with the frames is not there.");
+        if (!batchRunning_) QMessageBox::warning(this, "xLamina", QString("The folder with the frames is not there any more:\n%1\n\nIs its drive still connected? "
+                                                                          "Connect it and press Render again, or open the stack where it is now.").arg(QDir::toNativeSeparators(folder_)));
+        return;
+    }
     // no NVIDIA GPU, or one too old: said here in words (a batch goes on and notes the failure per folder instead)
     if (QString gp = QString::fromStdString(stackcore::gpu_problem(jo.align.devs, true)); !gp.isEmpty() && !batchRunning_) {
         setStage("Cannot render: no usable NVIDIA GPU.");
@@ -2188,19 +2495,25 @@ void MainWindow::render() {
                                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
             if (a != QMessageBox::Yes) return;
             jo.dust.reset();
-            jobTag_.remove("_dust");
+            builtTag_.remove("_dust");
         }
     }
     // more frames than the depth stage takes: said now, not after the alignment and the first pass
-    if ((int)jobItems_.size() > stackcore::kMaxFrames && !batchRunning_) {
+    if ((int)builtItems_.size() > stackcore::kMaxFrames && !batchRunning_) {
         QMessageBox::warning(this, "xLamina", QString("%1 frames are ticked; one render takes at most %2.\n\n"
                                                       "Untick frames (every second one, or one end of the stack) and render again.")
-                                                  .arg(jobItems_.size()).arg(stackcore::kMaxFrames));
+                                                  .arg(builtItems_.size()).arg(stackcore::kMaxFrames));
         return;
     }
+    if (!confirmExisting(jo)) return;
+    jobItems_ = builtItems_;   // the render starts: its rows and its file tag
+    jobTag_ = builtTag_;
     if (!jo.stack.cache_frames) worker_.releaseCache();
     thumbs_.stop();   // resumed in onFinished
     cache_.clear();
+    // the compare window lets the last render go too, so that its memory is this render's to use: an open one keeps
+    // the pictures of its outputs to compare with the new ones, a closed one forgets them
+    if (twoUp_) { if (twoUp_->isVisible()) twoUp_->releaseRender(); else twoUp_->closeForNewStack(); }
     result_.reset();
     rebuildTabs();
     log_->clear();
@@ -2224,7 +2537,7 @@ void MainWindow::render() {
 // ----------------------------------------------------------------------------- the dust map
 
 void MainWindow::chooseDustMap() {
-    if (worker_.running()) { statusBar()->showMessage("A render is running; set the dust map when it has finished.", 4000); return; }
+    if (worker_.running()) { note("A render is running; set the dust map when it has finished.", 4000); return; }
     const QString start = !dustPath_.isEmpty() ? QFileInfo(dustPath_).absolutePath() : folder_.isEmpty() ? recent_.value(0) : folder_;
     const QString fn = QFileDialog::getOpenFileName(this, "Dust map: a photograph of an evenly lit white background", start,
                                                     QString("Images (*.tif *.tiff *.jpg *.jpeg *.png);;Images and raw files (*.tif *.tiff *.jpg *.jpeg *.png %1);;All files (*)").arg(kRawPatterns));
@@ -2247,6 +2560,7 @@ void MainWindow::chooseDustMap() {
 // An empty path drops it. quiet: no boxes (the path from the settings).
 bool MainWindow::setDustMap(const QString& path, bool quiet) {
     auto show = [this] {
+        syncDustRow();   // the map's own row in the list, when it is a file of the open folder
         dustClear_->setEnabled(!dustPath_.isEmpty());
         dustAdjust_->setEnabled(!dustPath_.isEmpty());
         if (dustPath_.isEmpty()) { dustLabel_->setText("none"); return; }
@@ -2257,7 +2571,7 @@ bool MainWindow::setDustMap(const QString& path, bool quiet) {
         dust_.reset();
         dustPath_.clear();
         show();
-        if (!quiet) statusBar()->showMessage("The dust map is no longer used.", 5000);
+        if (!quiet) note("The dust map is no longer used.", 5000);
         return true;
     }
     std::shared_ptr<const stackcore::DustFix> fix;
@@ -2276,7 +2590,7 @@ bool MainWindow::setDustMap(const QString& path, bool quiet) {
             show();
             dustLabel_->setText(QString("none (%1 could not be used)").arg(name));
             dustLabel_->setToolTip(QString::fromStdString(why));
-            statusBar()->showMessage(QString("The dust map %1 is not used: %2").arg(name, QString::fromStdString(why)), 15000);
+            note(QString("The dust map %1 is not used: %2").arg(name, QString::fromStdString(why)), 15000);
             return false;
         }
         fix = f;
@@ -2298,7 +2612,7 @@ bool MainWindow::setDustMap(const QString& path, bool quiet) {
     show();
     DiagLog::write(QString("dust map %1: %2 x %3, %4 spots, %5 pixels in and around them (darker by %6 %, margin %7 px)")
                        .arg(QFileInfo(path).fileName()).arg(fix->w).arg(fix->h).arg(fix->spots).arg(fix->px.size()).arg(100.0 * fix->darker, 0, 'f', 1).arg(fix->margin));
-    if (!quiet) statusBar()->showMessage(QString("Dust map set: %1 spot%2. They are taken out of every frame of %3 x %4 from now on.")
+    if (!quiet) note(QString("Dust map set: %1 spot%2. They are taken out of every frame of %3 x %4 from now on.")
                                              .arg(fix->spots).arg(fix->spots == 1 ? "" : "s").arg(fix->w).arg(fix->h), 8000);
     return true;
 }
@@ -2361,14 +2675,23 @@ QString MainWindow::failureMessage(const JobResultData& d) const {
     case Fail::Alignment:
         return QString("The frames could not be aligned: %1.\n\nIf one frame is unlike the others (another subject, a blank or badly "
                        "blurred frame), untick it and render again.").arg(detail);
+    case Fail::FramesUnusable:
+        return QString("%1 of the ticked frames cannot be stacked:\n%2").arg(d.align.rejected.size()).arg(detail);
     case Fail::TooManyFrames:
         return QString("The stack has %1 frames; one render takes at most %2.\n\nUntick frames (every second one, or one end of the "
                        "stack) and render again.").arg(detail).arg(stackcore::kMaxFrames);
     default: break;
     }
-    if (d.rc == 4)
+    if (d.rc == 4) {
+        // before the fusion (reading the frames, the alignment) there are no strips and no depth resolution to fall
+        // back to, and the advice is another: fewer things on the card at once
+        const bool early = d.stage.startsWith("reading") || d.stage.startsWith("frames from") || d.stage.startsWith("align") || d.align.T.empty();
+        if (early && !d.sweep && !d.regions && !d.composite)
+            return QString("The graphics card ran out of memory%1, before the stacking began.\n\nClose other programs that use the GPU. If it happens "
+                           "again, lower \"Pairs in flight\" and \"Streams per GPU\" in File > Preferences > Performance.").arg(during);
         return QString("The graphics card ran out of memory%1, even in strips and at a lower depth resolution.\n\nClose other programs "
                        "that use the GPU, set Output to Half resolution, or untick outputs you do not need.").arg(during);
+    }
     if (d.rc == 2) return QString("A setting was not accepted%1: %2").arg(during, d.error.isEmpty() ? "see the Log panel" : d.error);
     return QString("The render failed%1.\n\n%2\n\nHelp > Report a problem saves the details in one file to send.")
         .arg(during, d.error.isEmpty() ? "The Log panel has the details." : d.error);
@@ -2377,11 +2700,41 @@ QString MainWindow::failureMessage(const JobResultData& d) const {
 void MainWindow::cancel() {
     if (!worker_.running() || (bench_ && bench_->running())) return;
     worker_.cancel();
-    stageText_ = "Cancelling after the current frames…";
-    setStage(stageText_);
+    cancelling_ = true;
+    setStage(stageLine());
+}
+
+QString MainWindow::stageLine() const {
+    QString s = QString("%1 — %2 s").arg(stageText_).arg(elapsed_.elapsed() / 1000.0, 0, 'f', 1);
+    if (cancelling_) s = "Cancelling after the current frames… (" + s + ")";
+    if (!jobNotice_.isEmpty()) s += "  ·  " + jobNotice_;
+    return s;
+}
+
+void MainWindow::note(const QString& text, int ms) {
+    noteMs_ = std::min(ms, 5000);   // long enough to be read; the message itself stays for its own time unless something follows
+    noteClock_.start();
+    statusBar()->showMessage(text, ms);
+}
+
+QString MainWindow::fallbackWords(const stackcore::StackOptions::Result& R) {
+    QStringList l;
+    if (R.strips_used > 1) l << QString("in %1 strips").arg(R.strips_used);
+    if (R.depth_quarter) l << "at depth resolution 1/4";
+    if (R.no_rim_check) l << "without the fine focus's rim check";
+    return l.join(", ");
+}
+
+QString MainWindow::fallbackTag(const stackcore::StackOptions::Result& R) {
+    QString t;
+    if (R.strips_used > 1) t += QString("_%1strips").arg(R.strips_used);
+    if (R.depth_quarter) t += "_depth4";
+    if (R.no_rim_check) t += "_norim";
+    return t;
 }
 
 void MainWindow::setBusy(bool busy) {
+    if (!busy) { cancelling_ = false; jobNotice_.clear(); }
     renderBtn_->setEnabled(!busy);
     renderAct_->setEnabled(!busy);
     cancelBtn_->setEnabled(busy);
@@ -2400,7 +2753,7 @@ void MainWindow::onProgress(QString stage, double fraction) {
         return;
     }
     stageText_ = stage;
-    setStage(QString("%1 — %2 s").arg(stage).arg(elapsed_.elapsed() / 1000.0, 0, 'f', 1));
+    setStage(stageLine());
     progress_->setValue((int)std::lround(std::clamp(fraction, 0.0, 1.0) * 1000));
     // the frame count comes from here, not from the live view: the view is throttled and skips frames, so its
     // last frame index stalled short of the total ("194 of 200"). Every progress call is delivered.
@@ -2423,7 +2776,7 @@ void MainWindow::onProgress(QString stage, double fraction) {
         if (fraction > 0.0 && fraction < 1.0) progressStatus_ += QString(" — %1 %").arg((int)std::lround(fraction * 100));
     }
     if (!strip.isEmpty()) progressStatus_ = strip + progressStatus_;
-    statusBar()->showMessage(progressStatus_);
+    if (!noteHeld()) statusBar()->showMessage(progressStatus_);
 }
 
 // a building map or an output preview, already 8-bit and in sRGB (the LivePlayer converts them on its thread)
@@ -2470,11 +2823,18 @@ void MainWindow::onLog(QString line) {
 void MainWindow::setStatusGeometry(const JobResultData& d) {
     const auto& A = d.align;
     int cw = A.rect[2] - A.rect[0] + 1, ch = A.rect[3] - A.rect[1] + 1;
-    QString g = QString("%1 frames %2 x %3 → %4 x %5 (crop L%6 R%7 T%8 B%9), reference #%10, scale spread %11 %, "
+    // the size is the outputs' own (half the crop's at Half resolution, up to 3 px less after a render in strips);
+    // the reference by its file and its place counted from 1, as the list shows the frames
+    const bool sized = d.result.w > 0 && d.result.h > 0;
+    const int ow = sized ? d.result.w : cw, oh = sized ? d.result.h : ch;
+    const QString refName = A.ref >= 0 && A.ref < (int)A.paths.size() ? QString::fromStdWString(A.paths[A.ref].filename().wstring()) : QString("?");
+    QString g = QString("%1 frames %2 x %3 → %4 x %5%16 (crop L%6 R%7 T%8 B%9), reference %10 (frame %17), scale spread %11 %, "
                         "%12/%13 pairs used, %14 outliers, NCC median %15")
-                    .arg(A.paths.size()).arg(A.W).arg(A.H).arg(cw).arg(ch).arg(A.rect[0]).arg(A.W - 1 - A.rect[2]).arg(A.rect[1])
-                    .arg(A.H - 1 - A.rect[3]).arg(A.ref).arg(100 * (A.smax / A.smin - 1), 0, 'f', 3)
-                    .arg(A.G.pairs_used).arg(A.G.pairs_total).arg(A.G.outliers).arg(A.G.ncc_median, 0, 'f', 4);
+                    .arg(A.paths.size()).arg(A.W).arg(A.H).arg(ow).arg(oh).arg(A.rect[0]).arg(A.W - 1 - A.rect[2]).arg(A.rect[1])
+                    .arg(A.H - 1 - A.rect[3]).arg(refName).arg(100 * (A.smax / A.smin - 1), 0, 'f', 3)
+                    .arg(A.G.pairs_used).arg(A.G.pairs_total).arg(A.G.outliers).arg(A.G.ncc_median, 0, 'f', 4)
+                    .arg(sized && ow < cw - 3 ? " at half resolution" : "").arg(A.ref + 1);
+    if (const QString gaveUp = fallbackWords(d.result); !gaveUp.isEmpty()) g += QString("\nGPU memory was short: rendered %1").arg(gaveUp);
     if (fov_->value() > 0) {
         double upp = fov_->value() * 1000.0 / A.W;
         g += QString("\n%1 µm/px at the reference depth, %2–%3 µm/px over the stack depth; output FOV %4 x %5 mm")
@@ -2499,6 +2859,10 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     shifted_.clear();
     soft_.clear();
     warped_.clear();
+    // (a job that ended before its alignment leaves no flags: the three Drop actions stayed enabled on empty lists)
+    dropShifted_->setEnabled(false);
+    dropSoft_->setEnabled(false);
+    dropWarped_->setEnabled(false);
     int n = (int)A.T.size();
     if (n != jobItems_.size() || n < 2) return;
     stackcore::FrameSharpness sharp;
@@ -2621,7 +2985,7 @@ void MainWindow::syncAllFramesBox() {
     int ticked = 0, total = 0;
     for (int r = 0; r < frameList_->count(); ++r) {
         QListWidgetItem* o = frameList_->item(r);
-        if (o->data(Qt::UserRole).toInt() < 0) continue;
+        if (o->data(Qt::UserRole).toInt() < 0 || o->data(kDustRowRole).toBool()) continue;
         ++total;
         if (o->checkState() == Qt::Checked) ++ticked;
     }
@@ -2632,14 +2996,14 @@ void MainWindow::syncAllFramesBox() {
 }
 
 void MainWindow::tickAllFrames() {
-    if (worker_.running()) { statusBar()->showMessage("A render is running; the list changes when it has finished.", 4000); return; }
+    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
     int n = 0;
     for (int r = 0; r < frameList_->count(); ++r) {
         QListWidgetItem* o = frameList_->item(r);
-        if (o->data(Qt::UserRole).toInt() < 0) continue;
+        if (o->data(Qt::UserRole).toInt() < 0 || o->data(kDustRowRole).toBool()) continue;
         if (o->checkState() != Qt::Checked) { o->setCheckState(Qt::Checked); ++n; }
     }
-    statusBar()->showMessage(n ? QString("%1 frame%2 ticked again; every frame is in the next render.").arg(n).arg(n == 1 ? "" : "s")
+    note(n ? QString("%1 frame%2 ticked again; every frame is in the next render.").arg(n).arg(n == 1 ? "" : "s")
                                : QString("Every frame was ticked already."), 4000);
 }
 
@@ -2648,7 +3012,7 @@ void MainWindow::tickAllFrames() {
 // files left out of the stack (grey) go to the end; a second copy of a frame sorts with its original; ties keep the
 // list's order; the selected row stays selected.
 void MainWindow::sortFrames(bool byTime) {
-    if (worker_.running()) { statusBar()->showMessage("A render is running; the list changes when it has finished.", 4000); return; }
+    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
     if (frameList_->count() < 2) return;
     QCollator coll;
     coll.setNumericMode(true);
@@ -2675,7 +3039,7 @@ void MainWindow::sortFrames(bool byTime) {
     if (current) { frameList_->setCurrentItem(current); frameList_->scrollToItem(current); }
     QString msg = byTime ? "Frames sorted by the time they were taken" : "Frames sorted by file name";
     if (byTime && noTime) msg += QString(" (%1 without a capture time in the file: their modification time was used)").arg(noTime);
-    statusBar()->showMessage(msg + ".", 6000);
+    note(msg + ".", 6000);
 }
 
 void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
@@ -2737,12 +3101,43 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
         const auto& A = result_->align;
         result_->settingsTag += QString("_%1mm").arg(fov_->value() * (A.rect[2] - A.rect[0] + 1) / A.W, 0, 'f', 2);
     }
+    result_->settingsTag += fallbackTag(result_->result);   // "_3strips", "_depth4": not the render that was asked for
     setBusy(false);
     liveView_->hide();
     resumeThumbnails();
     labelWobble(data->align, &data->result);
     if (data->rc != 0) restoreViewAfterJob();   // cancelled or failed: no output takes the last live view's place
     if (data->rc == 3) { setStage("Cancelled."); if (batchRunning_) batchFinish(true); return; }
+    // ticked frames that cannot be opened, or are another size than the rest (deleted, being exported again, exported
+    // at another size since the folder was opened): nothing was rendered. Named, unticked and greyed, so the next
+    // Render stacks the others (the render used to go on without them, and said so only in the log)
+    if (data->rc != 0 && data->fail.kind == stackcore::Fail::FramesUnusable && !data->align.rejected.empty() && !batchRunning_) {
+        const auto& rej = data->align.rejected;
+        const size_t total = data->align.paths.size();
+        const bool all = rej.size() >= total, rows = (size_t)jobItems_.size() == total;
+        QStringList lines;
+        for (const auto& r : rej) {
+            if (r.index < 0 || (size_t)r.index >= total) continue;
+            const QString why = QString::fromStdString(r.why);
+            if (lines.size() < 8) lines << QString("%1: %2").arg(QString::fromStdWString(data->align.paths[r.index].filename().wstring()), why);
+            if (all || !rows) continue;
+            QListWidgetItem* it = jobItems_[r.index];
+            it->setCheckState(Qt::Unchecked);
+            it->setForeground(Qt::gray);
+            it->setToolTip(QString("Left out of the stack: %1.\nTick it again when the file is back as it was.").arg(why));
+        }
+        if ((int)rej.size() > lines.size()) lines << QString("… and %1 more").arg(rej.size() - lines.size());
+        syncAllFramesBox();
+        setStage(all ? QString("Stopped: none of the %1 ticked frames can be opened.").arg(total)
+                     : QString("Stopped: %1 ticked frame%2 cannot be stacked (now unticked and grey in the list).").arg(rej.size()).arg(rej.size() == 1 ? "" : "s"));
+        QMessageBox::warning(this, "xLamina",
+            all ? QString("None of the %1 ticked frames can be opened:\n\n%2\n\nNothing was rendered. Is the drive with the frames still connected?").arg(total).arg(lines.join('\n'))
+                : QString("%1 of the %2 ticked frames cannot be stacked:\n\n%3\n\nNothing was rendered. %4 unticked now and grey in the list: press Render to stack "
+                          "the others, or put the file%5 back as %6 and tick %7 again.")
+                      .arg(rej.size()).arg(total).arg(lines.join('\n'), rej.size() == 1 ? "It is" : "They are", rej.size() == 1 ? "" : "s",
+                           rej.size() == 1 ? "it was" : "they were", rej.size() == 1 ? "it" : "them"));
+        return;
+    }
     if (data->rc != 0) {
         const QString msg = failureMessage(*data);
         QString first = msg.section('\n', 0, 0);   // the bar and the batch's list take the message's first line
@@ -2766,8 +3161,12 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
         }
         return;
     }
-    if (unwritten) setStage(QString("Rendered in %1 s, but NOT written to the output folder. Use Save as.").arg(data->seconds, 0, 'f', 1));
-    else setStage(QString("Done in %1 s (alignment %2 s, fusion %3 s).").arg(data->seconds, 0, 'f', 1).arg(data->align.seconds, 0, 'f', 1).arg(data->result.seconds, 0, 'f', 1));
+    // what the render gave up to fit the memory is said where the result is announced, not only in the log
+    const QString gaveUp = fallbackWords(data->result);
+    const QString gaveUpNote = gaveUp.isEmpty() ? QString() : QString(" GPU memory was short: rendered %1.").arg(gaveUp);
+    if (unwritten) setStage(QString("Rendered in %1 s, but NOT written to the output folder. Use Save as.").arg(data->seconds, 0, 'f', 1) + gaveUpNote);
+    else setStage(QString("Done in %1 s%4 (alignment %2 s, fusion %3 s).").arg(data->seconds, 0, 'f', 1).arg(data->align.seconds, 0, 'f', 1).arg(data->result.seconds, 0, 'f', 1)
+                      .arg(data->stack && data->stack->po.g.scale < 1.0 ? ", at half resolution" : "") + gaveUpNote);   // (Output stays on Half between sessions)
     progress_->setValue(0);   // the bar empties when the work is done; its text says so
     setStatusGeometry(*data);
     depthStyle_.lo = 0;   // the range belongs to a stack: the new one starts on all of its frames
@@ -2781,6 +3180,9 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     rebuildTabs();
     tabs_->setCurrentIndex(0);
     showOutput(0);
+    // an open compare window takes the new outputs at once (it went on showing the render before, and Retouch
+    // worked on that one); a closed one is fed when it is opened
+    if (twoUp_ && twoUp_->isVisible() && !batchRunning_) feedCompare();
     if (unwritten && !batchRunning_)
         QMessageBox::warning(this, "xLamina", QString("The render finished, but its files could not be written:\n%1\n\n"
                                                       "The images are still here: look at them, and use Save as to keep them somewhere else. "
@@ -2819,7 +3221,7 @@ void MainWindow::batch() { batchDialog({}); }
 // and report.json go to <folder>_stacker. A folder that fails or holds no stack is noted and skipped.
 void MainWindow::batchDialog(const QStringList& preset) {
     if (batchRunning_ || worker_.running() || (bench_ && bench_->running())) {
-        statusBar()->showMessage("A render is running; queue a batch when it has finished.", 4000);
+        note("A render is running; queue a batch when it has finished.", 4000);
         return;
     }
     QDialog dlg(this);
@@ -2987,6 +3389,10 @@ void MainWindow::showOutput(int tab) {
             same = !o.isNull() && o.size() == img.size();
         }
         setViewScale(same ? outFovFrac_ : 0);
+        if (same && result_ && result_->align.W > 0 && result_->align.H > 0) {   // the outputs' crop of the frame: the measured lines keep their places
+            const auto& A = result_->align;
+            setMeasureSpace(QRectF((double)A.rect[0] / A.W, (double)A.rect[1] / A.H, (double)(A.rect[2] - A.rect[0] + 1) / A.W, (double)(A.rect[3] - A.rect[1] + 1) / A.H));
+        }
     }
     view_->setLabel(compare_.contains(name) ? name + "  (comparison)" : name);
     statusBar()->showMessage(QString("%1 — %2 x %3%4").arg(name).arg(img.width()).arg(img.height()).arg(compare_.contains(name) ? " (comparison image)" : ""));
@@ -3002,12 +3408,13 @@ bool MainWindow::eventFilter(QObject* o, QEvent* e) {
         if (t >= 0 && compare_.contains(tabs_->tabText(t))) {
             const QString name = tabs_->tabText(t);
             compare_.remove(name);
+            comparePaths_.remove(name);
             cache_.remove(name);
             rebuildTabs();
             if (tabs_->count()) showOutput(tabs_->currentIndex());
             else { current_.clear(); view_->setImage(QImage(), false); view_->setLabel({}); }
             setBusy(worker_.running());
-            statusBar()->showMessage(QString("%1 closed.").arg(name), 4000);
+            note(QString("%1 closed.").arg(name), 4000);
             return true;
         }
     }
@@ -3017,7 +3424,7 @@ bool MainWindow::eventFilter(QObject* o, QEvent* e) {
 void MainWindow::saveCurrent() {
     // a frame is on screen (one was clicked in the list): Save as means the output of the current tab
     if ((current_.isEmpty() || current_ == "frame") && tabs_->count() > 0 && tabs_->currentIndex() >= 0) showOutput(tabs_->currentIndex());
-    if (current_.isEmpty() || current_ == "frame") { statusBar()->showMessage("Nothing to save yet: render first.", 5000); return; }
+    if (current_.isEmpty() || current_ == "frame") { note("Nothing to save yet: render first.", 5000); return; }
     bool isCompare = compare_.contains(current_);
     if (!result_ && !isCompare) return;
     // a render's file carries its finish time, settings and output field of view:
@@ -3041,22 +3448,41 @@ void MainWindow::saveCurrent() {
         && !fn.endsWith(".jpeg", Qt::CaseInsensitive) && !fn.endsWith(".png", Qt::CaseInsensitive))
         fn += selected == fJpg ? ".jpg" : selected == fPng ? ".png" : ".tif";
     bool ok = false;
-    if (!isCompare && (fn.endsWith(".tif", Qt::CaseInsensitive) || fn.endsWith(".tiff", Qt::CaseInsensitive))) {
-        const auto& R = result_->result;
-        for (size_t i = 0; i < R.names.size(); ++i)
-            if (QString::fromStdString(R.names[i]) == current_) ok = write_tiff_rgb16(fn.toStdString(), R.images[i], R.w, R.h, R.icc);   // the frames' profile
-        if (current_ == "depth") ok = outputImage("depth").save(fn);
-    } else {
-        QImageWriter w(fn);   // JPEG / PNG: the displayed (sRGB) image, 8 bits per channel
-        w.setQuality(100);
-        ok = w.write(outputImage(current_));
-    }
-    statusBar()->showMessage(ok ? QString("Saved %1").arg(QDir::toNativeSeparators(fn)) : QString("Could not save %1").arg(fn), 5000);
+    QString why;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    try {
+        if (!isCompare && (fn.endsWith(".tif", Qt::CaseInsensitive) || fn.endsWith(".tiff", Qt::CaseInsensitive))) {
+            const auto& R = result_->result;
+            std::string w;
+            for (size_t i = 0; i < R.names.size(); ++i)
+                if (QString::fromStdString(R.names[i]) == current_) ok = write_tiff_rgb16(fn.toStdString(), R.images[i], R.w, R.h, R.icc, &w);   // the frames' profile
+            if (current_ == "depth") {   // the map's picture as it is on screen, through the engine's writer (no TIFF writer of Qt's is shipped)
+                const QImage d = outputImage("depth").convertToFormat(QImage::Format_RGB888);
+                std::vector<float> px((size_t)d.width() * d.height() * 3);
+                for (int y = 0; y < d.height(); ++y) {
+                    const uchar* row = d.constScanLine(y);
+                    float* out = px.data() + (size_t)y * d.width() * 3;
+                    for (int x = 0; x < d.width() * 3; ++x) out[x] = row[x] / 255.f;
+                }
+                ok = !d.isNull() && write_tiff_rgb16(fn.toStdString(), px, d.width(), d.height(), {}, &w);
+            }
+            why = QString::fromStdString(w);
+        } else {
+            QImageWriter w(fn);   // JPEG / PNG: the displayed (sRGB) image, 8 bits per channel
+            w.setQuality(100);
+            ok = w.write(outputImage(current_));
+            if (!ok) why = w.errorString();
+        }
+    } catch (const std::bad_alloc&) { why = "this PC ran out of memory (RAM)"; }
+    QApplication::restoreOverrideCursor();
+    if (ok) { note(QString("Saved %1").arg(QDir::toNativeSeparators(fn)), 8000); return; }
+    // (a line in the status bar for five seconds: the file was taken for saved)
+    QMessageBox::warning(this, "xLamina", QString("The image was NOT saved:\n%1\n\n%2").arg(QDir::toNativeSeparators(fn), why.isEmpty() ? QString("The file could not be written.") : why));
 }
 
 void MainWindow::openOutputFolder() {
     QString d = result_ && !result_->outDir.isEmpty() ? result_->outDir : outDir_->text();
-    if (d.isEmpty() || !QDir(d).exists()) { statusBar()->showMessage("No output folder yet.", 3000); return; }
+    if (d.isEmpty() || !QDir(d).exists()) { note("No output folder yet.", 3000); return; }
     QDesktopServices::openUrl(QUrl::fromLocalFile(d));
 }
 
@@ -3064,7 +3490,7 @@ void MainWindow::openOutputFolder() {
 
 void MainWindow::benchmark() {
     if (bench_) { bench_->raise(); bench_->activateWindow(); return; }
-    if (worker_.running()) { statusBar()->showMessage("A render is running; the benchmark can start when it has finished.", 4000); return; }
+    if (worker_.running()) { note("A render is running; the benchmark can start when it has finished.", 4000); return; }
     JobOptions jo;
     QStringList frames;
     if (!folder_.isEmpty()) {
@@ -3084,7 +3510,7 @@ void MainWindow::benchmark() {
     connect(bench_, &BenchmarkDialog::applySettings, this, [this](PerfSettings p) {
         perfToUi(p);
         saveSettings();
-        statusBar()->showMessage("Performance settings applied: " + p.summary(), 8000);
+        note("Performance settings applied: " + p.summary(), 8000);
     });
     // Render is held while the benchmark runs; the main window shows no live view of its runs
     connect(bench_, &BenchmarkDialog::runningChanged, this, [this](bool on) {
@@ -3109,7 +3535,7 @@ void MainWindow::checkForUpdates() {
     updateManual_ = true;
     if (update_.valid()) { showUpdate(); return; }   // the start-up check already found one
     if (updater_.busy()) return;
-    statusBar()->showMessage("Checking GitHub for the latest release…", 4000);
+    note("Checking GitHub for the latest release…", 4000);
     updater_.check();
 }
 
@@ -3120,7 +3546,7 @@ void MainWindow::onUpdateAvailable(const ReleaseInfo& r) {
     updateBtn_->setToolTip(QString("xLamina %1 is available (this is %2). Click to read what changed and update.").arg(r.version, XLAMINA_VERSION));
     updateAct_->setVisible(!skipped || updateManual_);
     if (updateManual_) { updateManual_ = false; showUpdate(); }
-    else if (!skipped) statusBar()->showMessage(QString("xLamina %1 is available: the Update button at the right of the toolbar.").arg(r.version), 12000);
+    else if (!skipped) note(QString("xLamina %1 is available: the Update button at the right of the toolbar.").arg(r.version), 12000);
 }
 
 void MainWindow::showUpdate() {
@@ -3212,7 +3638,7 @@ void MainWindow::showUpdate() {
 
 void MainWindow::notifyUpdated(const QString& from) {
     QString line = QString("Updated to xLamina %1 (from %2). Help > What's new lists the changes.").arg(XLAMINA_VERSION, from);
-    statusBar()->showMessage(line, 15000);
+    note(line, 15000);
     onLog(line);
     QTimer::singleShot(600, this, &MainWindow::whatsNew);   // after an update: what it brought
 }
@@ -3287,6 +3713,19 @@ void MainWindow::preferences() {
     gf->addRow("Soft frame below", softCutoff_);
     gf->addRow("Rolling shutter", fixRs_);   // built with the Render column (its settings and file-name tags)
     gf->addRow("", fixBanding_);
+    // what a render does with B.tif, C.tif ... of an earlier render in its output folder (confirmExisting)
+    existingBox_ = new QComboBox;
+    existingBox_->addItem("Ask before each render", "ask");
+    existingBox_->addItem("Keep them, renamed with their time", "keep");
+    existingBox_->addItem("Replace them", "replace");
+    existingBox_->setCurrentIndex(std::max(0, existingBox_->findData(existingMode_)));
+    existingBox_->setToolTip("A render writes B.tif, C.tif ... into the output folder. This is what happens to files of those names\n"
+                             "that an earlier render left there. Kept files are renamed like B_2026-11-28_09-45-12.tif.");
+    connect(existingBox_, &QComboBox::currentIndexChanged, this, [this](int i) {
+        existingMode_ = existingBox_->itemData(i).toString();
+        appSettings().setValue("render/existing", existingMode_);
+    });
+    gf->addRow("Earlier output files", existingBox_);
     QCheckBox* upd = new QCheckBox("Check for updates when xLamina starts");
     upd->setChecked(autoUpdateAct_->isChecked());
     connect(upd, &QCheckBox::toggled, autoUpdateAct_, &QAction::setChecked);
@@ -3338,6 +3777,7 @@ void MainWindow::preferences() {
     QDialogButtonBox* bb = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(bb, &QDialogButtonBox::rejected, d, &QDialog::hide);
     l->addWidget(bb);
+    guardWheel(gen);   // the wheel over a setting changes it only once it was clicked
     d->show();
 }
 
@@ -3362,7 +3802,7 @@ void MainWindow::openManual(const QString& section) {
             }
         }
         QDesktopServices::openUrl(url);
-        statusBar()->showMessage("The manual opens in the browser.", 4000);
+        note("The manual opens in the browser.", 4000);
         return;
     }
     QMessageBox::information(this, "xLamina", QString("The manual was not found: %1 is missing.\nIt comes with the release zip.")
@@ -3430,12 +3870,13 @@ void MainWindow::dropEvent(QDropEvent* e) {
         QString ext = fi.suffix().toLower();
         if (result_ && (ext == "tif" || ext == "tiff" || ext == "jpg" || ext == "jpeg" || ext == "png")) {
             TiffInfo info = tiff_probe(p.toStdWString());
-            if (info.ok() && info.samples >= 3) { pendingCompare_ = fi.fileName(); compareLoader_.start({p}, 1 << 20); }
+            if (info.ok() && info.samples >= 3) { pendingCompare_ = fi.fileName(); comparePaths_[fi.fileName()] = p; compareLoader_.start({p}, 1 << 20); }
             else {
                 QString why;
                 QImage img = readImageViaWindows(p, &why);
                 if (img.isNull()) QMessageBox::warning(this, "xLamina", QString("%1 could not be read:\n%2").arg(fi.fileName(), why));
                 else {
+                    comparePaths_[fi.fileName()] = p;
                     compare_[fi.fileName()] = img;
                     rebuildTabs();
                     for (int i = 0; i < tabs_->count(); ++i) if (tabs_->tabText(i) == fi.fileName()) tabs_->setCurrentIndex(i);

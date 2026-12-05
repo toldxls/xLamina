@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QPainter>
+#include <QScreen>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -16,7 +17,11 @@ DustDialog::DustDialog(const QString& path, float darker, int margin, QWidget* p
     setWindowTitle("Dust map — " + QFileInfo(path).fileName());
     setWindowFlag(Qt::WindowContextHelpButtonHint, false);
     setWindowFlag(Qt::WindowMaximizeButtonHint, true);
-    resize(1200, 820);
+    {   // inside the screen it opens on (1200 x 820 put its buttons below a laptop's screen)
+        const QScreen* sc = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen();
+        const QRect avail = sc ? sc->availableGeometry() : QRect(0, 0, 1200, 820);
+        resize(std::min(1200, avail.width() - 40), std::min(820, avail.height() - 60));
+    }
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
     std::string why;

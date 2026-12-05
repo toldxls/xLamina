@@ -16,12 +16,16 @@
 class SweepDialog : public QDialog {
     Q_OBJECT
 public:
-    SweepDialog(const stackcore::StackOptions& base, const QString& defaultOut, QWidget* parent = nullptr);
+    // What the last render of this stack took, for the estimate: its alignment, its pass 1, and the rest of its fusion
+    // (seconds; all 0 = not known, the estimate is then a guess and says so)
+    struct Timing { double align = 0, pass1 = 0, rest = 0; };
+    SweepDialog(const stackcore::StackOptions& base, const QString& defaultOut, const Timing& timing, QWidget* parent = nullptr);
     std::vector<stackcore::SweepVariant> variants() const;   // the base first
     QString outDir() const { return out_->text(); }
 
 private:
     void updateSummary();
+    Timing timing_;
     // the two sets, made from the panel's own values (half and double of what is set), and the pass-1 groups of each
     std::vector<stackcore::SweepVariant> quickSet_, extraSet_;
     int quickGroups_ = 1, extraGroups_ = 0;

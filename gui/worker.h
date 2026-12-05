@@ -111,6 +111,7 @@ public:
 signals:
     void progress(QString stage, double fraction);
     void logLine(QString line);
+    void notice(QString what);   // the job goes on, but not as asked: in strips, at a coarser depth resolution (Hooks::notice)
     void finished(std::shared_ptr<JobResultData> data);
 
 private:

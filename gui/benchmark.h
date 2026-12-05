@@ -45,6 +45,9 @@ signals:
 
 protected:
     void closeEvent(QCloseEvent* e) override;
+    // Esc goes the way of the window's close button: a dialog's own reject() hides it without a close event, so a
+    // running benchmark was neither stopped nor reported as ended, and Render stayed disabled
+    void reject() override { close(); }
 
 private slots:
     void startStop();

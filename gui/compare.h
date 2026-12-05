@@ -7,6 +7,7 @@
 
 #include <QColorSpace>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDoubleSpinBox>
 #include <QImage>
 #include <QLabel>
@@ -44,6 +45,18 @@ public:
     ~CompareWindow() override;
     // path, when given, is the 16-bit file behind an in-memory image (the render's outputs): retouching reads it
     void addImage(const QString& name, const QImage& img, const QString& note = {}, const QString& path = {});
+    // an output of the render given to setRender just before: retouching takes its 16-bit data from the render itself
+    // (path: the file the render wrote, for the names Save result offers). The outputs of the render before it stay in
+    // the list under their name with that render's time after it
+    void addOutput(const QString& name, const QImage& img, const QString& path);
+    // retouching is on with work that is in no file (strokes, regions rendered again or only marked)
+    bool hasUnsavedRetouch() const;
+    // another stack is opened in the main window (which has asked about unsaved work): Retouch ends, the render's
+    // outputs, frames and depth map leave the list, the window closes. Files added here stay in the list
+    void closeForNewStack();
+    // the main window is about to render again: the render held here is let go (its memory is the new render's to
+    // use), unless regions of it are marked in a retouch
+    void releaseRender();
     void addFile(const QString& name, const QString& path, const QString& note = {}, double change = -1);   // read when first shown
     void openSweep(const QString& dir);                                                 // dir/sweep.json
     void select(int pane, const QString& name);
@@ -94,6 +107,9 @@ public:
     // ... and a clone stroke: the place copied from picked as Alt + click would, then the brush dragged from a to b
     QString testClone(QPointF from, QPointF a, QPointF b, bool matchTone);
     void testUndo() { retouchUndo(); }
+    void testReset() { retouchReset(); }
+    QString testState() const;   // the retouch as it stands: a hash of the result's 16-bit data, the strokes, the layers, the source
+    QString testList() const;    // the rows (name, whose output, with a picture or not) and what the panes show
     ImageView* testView(int pane) { return view_[std::clamp(pane, 0, kPanes - 1)]; }   // a pane's view (0 = the left one), for the manual's grabs
     QString testPickLeft(const QString& name);   // ... the image picked for the left pane, as a double-click in the list picks it
     QString testBrokenStroke();                  // ... a stroke cut short by a tool switched on during the drag
@@ -149,6 +165,11 @@ private:
         const void* owner = nullptr;
         int frame = -1;
         QString frameFile;    // the frame's file (the entry itself has no path: its pixels are the lined-up ones)
+        // an output of a render (addOutput): which render (renderId_ when it was added; 0 = not an output), and its
+        // file's time then. The file is this image only while it still has that time: a later render replaces it, or
+        // sets it aside under another name
+        quint64 render = 0;
+        QDateTime fileTime;
         bool pick = false;    // ticked for Make composite
         double fovMm = 0;     // the width the image stands for, mm, when neither its name nor its size says it (a composite: its reference's)
         double change = -1;   // a sweep variant: % of B's pixels differing > 2 % from the base (sweep.json change_pct); -1 = unknown
@@ -199,10 +220,28 @@ private:
     // ---- retouch
     // the mask before the stroke, inside r; and, when the stroke changed the clone layer there, that layer before it
     struct Stroke { QRect r; std::vector<uint8_t> mask, ca; std::vector<uint16_t> cl; std::vector<QRgb> cd; };
+    // The strokes painted from one source, once another source was picked. Picking another source commits them to the
+    // target (the mask says how much of THE source each pixel takes, and there is one source at a time); what that
+    // changed is kept here, per 256 px tile a stroke had touched: the target, the mask and the clone layer's share as
+    // they were. Undo, past the first stroke of the source in use, puts them back and makes this layer's image the
+    // source again; Reset goes back through every layer.
+    struct Tile { QRect r; std::vector<uint16_t> tgt; std::vector<QRgb> disp; std::vector<uint8_t> mask, ca; };
+    struct Layer {
+        int source = -1;
+        std::vector<Stroke> undo;
+        bool dropped = false;
+        std::vector<Tile> tiles;
+        size_t bytes = 0;
+    };
     struct Retouch {
         bool on = false;
         int w = 0, h = 0;
         int target = -1, source = -1;
+        std::vector<Layer> layers;   // oldest first
+        bool eight = false;          // the target's data is its 8-bit screen copy (no 16-bit source for it)
+        QColorSpace space;           // the colour space of the target's data: a source in another one is converted to it
+        size_t painted = 0;          // pixels painted or copied (counted when the strokes change, not at every status line)
+        bool countStale = true;
         std::vector<uint16_t> tgt16, src16, res16;   // RGB interleaved
         QImage tgtDisp, srcDisp, resDisp;            // 8-bit sRGB
         std::vector<uint8_t> mask;
@@ -210,7 +249,9 @@ private:
         Stroke current;
         bool inStroke = false, dirty = false, peek = false;
         bool blocked = false;   // the right pane shows an image that cannot be painted from (another size): the brush paints nothing
-        bool baked = false, dropped = false;   // unsaved strokes that Undo no longer reaches: baked into the target, or past the undo depth
+        // dropped: strokes of the source in use that are past the undo depth. baked: work that neither Undo nor Reset
+        // reaches any more (regions that a change of source made part of the target, layers let go for their memory)
+        bool baked = false, dropped = false;
         QPointF last;
         std::vector<uint8_t> icc;
         // the target before any region's patch (kept from the first patch on): the target is rebuilt from it and the
@@ -314,11 +355,27 @@ private:
     void showRegions();                 // the outlines in both panes and the list's rows
     int selectedRegion() const;
     void setRefining(bool on);
-    bool load16(const Entry& e, std::vector<uint16_t>& out, int& w, int& h, std::vector<uint8_t>* icc);
+    // an entry's pixels at 16 bits: from the render (its outputs), its lined-up pixels (a frame), its file, or failing
+    // those its 8-bit screen copy x 257 (*eight). space: the colour space those values are in
+    bool load16(const Entry& e, std::vector<uint16_t>& out, int& w, int& h, std::vector<uint8_t>* icc, QColorSpace* space = nullptr, bool* eight = nullptr);
     void retouchToggle(bool on);
     bool retouchSetSource(int index);   // false when the source does not fit the target
     void showBrushBlocked();            // the brush circle red while the brush would paint nothing (rt_.blocked)
-    void retouchBake();                 // commit the strokes: the result becomes the new target
+    void retouchBake();                 // commit the strokes: the result becomes the new target, a Layer keeps the way back
+    void retouchUnbake(std::vector<uint16_t>&& src);   // the last layer back: its image (src: its pixels) is the source again, its strokes Undo's
+    void endStroke();                   // the stroke under way, if any, finished (a key or a click during the drag)
+    int strokeCount() const;            // the strokes Undo and Reset still reach, over every layer
+    bool retouchUnsaved() const;        // the result differs from the image retouching began with and from what was saved last
+    // leaving Retouch drops what is in no file: asked once, naming it (strokes, regions rendered again, regions only
+    // marked). True = nothing to lose, or the answer was to leave
+    bool confirmLeaveRetouch(const QString& doing);
+    bool leaveAsked_ = false;           // the question was asked by the caller: retouchToggle(false) does not ask again
+    void dropRenderEntries();           // the render's outputs, frames and depth map out of the list (retouching off)
+    void removeEntries(const std::function<bool(const Entry&, int)>& gone);   // rows out of the list, with everything that points at rows kept right (retouching off)
+    quint64 renderId_ = 0, nextRenderId_ = 1;   // render_'s number among the renders this window has held (0 = none)
+    // a click in the list fills the active pane at once; when it turns out to be the first half of a double-click
+    // (which picks the image for the LEFT pane), the active pane goes back to what it showed
+    int clickRow_ = -1, clickPrev_ = -1;
     void dab(QPointF p);
     void composite(const QRect& r);
     void growSnapshot(const QRect& r);

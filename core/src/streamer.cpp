@@ -110,7 +110,12 @@ StreamerStats stream_frames(const std::vector<std::filesystem::path>& paths, con
         if (!infos[k].ok()) st.errors.push_back(paths[k].filename().string() + ": " + infos[k].error);
         else max_px = std::max(max_px, infos[k].pixel_bytes());
     }
-    if (max_px == 0) return st;
+    if (max_px == 0) {
+        // no frame could be opened (the frames' drive went away during the job): the callers read a count per card
+        // from the result whatever it holds, and there was none, which ended the program
+        st.frames_per_device.assign(std::max<size_t>(opt.devices.size(), 16), 0);
+        return st;
+    }
     // one size per pass: the callers allocate their device frames for the first frame's size, so a frame of
     // another size (a list written by hand, a file replaced since the folder was scanned) is left out here
     for (int k = 0, k0 = -1; k < N; ++k) {

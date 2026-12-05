@@ -43,6 +43,10 @@ public:
 
 ImageView::ImageView(QWidget* parent) : QGraphicsView(parent) {
     setScene(&scene_);
+    // a folder or an image dropped on the picture is the window's to open: a graphics view takes drags for the items
+    // of its scene, which take none
+    setAcceptDrops(false);
+    viewport()->setAcceptDrops(false);
     setBackgroundBrush(QColor(32, 32, 32));
     setDragMode(QGraphicsView::ScrollHandDrag);
     setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
@@ -491,7 +495,8 @@ void ImageView::drawForeground(QPainter* p, const QRectF&) {
         if (5 * nice <= target) nice *= 5; else if (2 * nice <= target) nice *= 2;
         const double w = nice / umPerPx;
         if (w >= 20 && vp.height() > 80) {
-            const QString text = unit == UnitAuto ? umText(nice)
+            // a round length, written as one: "1 mm", not "1.000 mm" (which is how a measured length is written)
+            const QString text = unit == UnitAuto ? (nice >= 1000 ? QString::number(nice / 1000, 'g', 6) + " mm" : QString::number(nice, 'g', 6) + " µm")
                                                   : QString::number(nice, 'g', 6) + (unit == UnitPx ? " px" : unit == UnitUm ? " µm" : unit == UnitMm ? " mm" : " cm");
             QFont f = p->font();
             f.setPointSize(11);

@@ -35,6 +35,9 @@
 //   --zoom-test Z       developer aid: the main view at zoom Z (1 = 100 %) twelve seconds into a job
 //   --hover FX,FY       developer aid: after the render, show the last tab and move a synthetic cursor to that
 //                       fraction of the view (the depth map's note and highlight, for an unattended grab)
+//   --auto-boxes LOG [--click "A;B"] [--quit-after S]   developer aid, off screen: every question and message box is
+//                       written to LOG and answered (the first button named in --click, else its default); the
+//                       program ends S seconds after its start, with the stage line written to the session's log
 // An exception that reaches the event loop (a slot that ran out of memory converting a whole image, say) ended the
 // program without a word. It is logged and said instead, and the window stays.
 class App : public QApplication {
@@ -72,7 +75,7 @@ int main(int argc, char** argv) {
     app.setWindowIcon(icon);
     applyTheme(appSettings().value("ui/theme", "dark").toString());
     for (int i = 1; i < argc; ++i)   // the unattended runs keep every window off the screen
-        if (const QString a = QString::fromLocal8Bit(argv[i]); a == "--manual" || a == "--regions" || a == "--sweep-test") { ManualShots::keepOffScreen(); break; }
+        if (const QString a = QString::fromLocal8Bit(argv[i]); a == "--manual" || a == "--regions" || a == "--sweep-test" || a == "--auto-boxes") { ManualShots::keepOffScreen(); break; }
     for (int i = 1; i + 1 < argc; ++i)
         if (QString::fromLocal8Bit(argv[i]) == "--report") {   // the report Help > Report a problem saves, into DIR, with no window
             QString why;
@@ -114,8 +117,8 @@ int main(int argc, char** argv) {
     w.show();
     bool autoRender = false, sample = false, selfUpdate = false, sweepTest = false;
     QStringList batchDirs, positional;
-    QString folder, shots, bench, updatedFrom, hover, manual, report, regions, regionsOut;
-    double every = 3, renderIn = -1, zoomTest = 0;
+    QString folder, shots, bench, updatedFrom, hover, manual, report, regions, regionsOut, autoBoxes, autoClick;
+    double every = 3, renderIn = -1, zoomTest = 0, quitAfter = 0;
     for (int i = 1; i < argc; ++i) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--batch") { for (++i; i < argc; ++i) batchDirs << QString::fromLocal8Bit(argv[i]); break; }
@@ -134,8 +137,49 @@ int main(int argc, char** argv) {
         else if (a == "--report" && i + 1 < argc) report = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--regions" && i + 1 < argc) regions = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--regions-out" && i + 1 < argc) regionsOut = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--auto-boxes" && i + 1 < argc) autoBoxes = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--click" && i + 1 < argc) autoClick = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--quit-after" && i + 1 < argc) quitAfter = atof(argv[++i]);
         else { folder = a; positional << a; }
     }
+    if (!autoBoxes.isEmpty()) {
+        // every question and message box: its text and buttons to the file, then the first button named in --click
+        // (texts separated by ';') or, failing that, its default button. A file window is closed. --quit-after ends the run.
+        QTimer* bt = new QTimer(&app);
+        const QStringList want = autoClick.split(';', Qt::SkipEmptyParts);
+        QObject::connect(bt, &QTimer::timeout, &app, [autoBoxes, want] {
+            QWidget* m = QApplication::activeModalWidget();
+            if (!m) return;
+            QFile f(autoBoxes);
+            f.open(QIODevice::Append | QIODevice::Text);
+            auto* box = qobject_cast<QMessageBox*>(m);
+            if (!box) {
+                f.write(QString("WINDOW \"%1\" closed\n").arg(m->windowTitle()).toUtf8());
+                if (auto* d = qobject_cast<QDialog*>(m)) d->reject(); else m->close();
+                return;
+            }
+            QStringList names;
+            QAbstractButton* pick = nullptr;
+            for (QAbstractButton* b : box->buttons()) {
+                names << b->text();
+                for (const QString& t : want) if (!pick && QString(b->text()).remove('&').compare(t, Qt::CaseInsensitive) == 0) pick = b;
+            }
+            if (!pick) pick = box->defaultButton();
+            if (!pick && !box->buttons().isEmpty()) pick = box->buttons().first();
+            f.write(QString("BOX: %1%2\n  buttons: %3 -> %4\n").arg(box->text(), box->informativeText().isEmpty() ? QString() : " | " + box->informativeText(), names.join(" / "),
+                                                                  pick ? pick->text() : QString("none")).toUtf8());
+            if (pick) pick->click();
+        });
+        bt->start(300);
+    }
+    if (quitAfter > 0) QTimer::singleShot((int)(quitAfter * 1000), &app, [&w] {
+        DiagLog::write(QString("--quit-after: stage \"%1\"").arg(w.testStage()));
+        if (!qEnvironmentVariable("XLAMINA_TEST_OUT").isEmpty()) {
+            QFile f(qEnvironmentVariable("XLAMINA_TEST_OUT"));
+            if (f.open(QIODevice::Append | QIODevice::Text)) f.write(("END: " + w.testStage() + "\n").toUtf8());
+        }
+        QCoreApplication::exit(0);
+    });
     if (!updatedFrom.isEmpty()) w.notifyUpdated(updatedFrom);
     if (selfUpdate) QMetaObject::invokeMethod(&w, &MainWindow::selfUpdate, Qt::QueuedConnection);
     // a folder, or several image files (a stack of just those: files dropped onto the program's icon arrive this way)

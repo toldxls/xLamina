@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <sys/stat.h>
 #include <list>
 #include <map>
 #include <memory>
@@ -66,6 +68,14 @@ namespace fs = std::filesystem;
         }                                                                                       \
     } while (0)
 
+// Is an exception's text a memory shortfall (which the fusion answers with strips or a coarser volume)? The driver's
+// "out of memory", the depth stage's "not enough GPU memory", an allocator's "bad allocation". Not every text with
+// the word in it: "an illegal memory access was encountered" is a fault, and was answered with five more attempts.
+static bool is_oom(const char* what) {
+    return what && (strstr(what, "out of memory") || strstr(what, "not enough GPU memory") || strstr(what, "bad allocation") || strstr(what, "bad_alloc") ||
+                    strstr(what, "out of host memory"));
+}
+
 // the first cause of a job's failure (pipeline.h); a memory shortfall of the PC is kept over a later consequence of it
 static std::mutex g_fail_m;
 static FailInfo g_fail;
@@ -113,8 +123,28 @@ static bool make_out_dir(const fs::path& od) {
 // The outputs as 16-bit TIFFs in `od`, one thread each (the conversion and the write of each: 0.68 s for three in a
 // row). Returns how many were written; one that was not is logged and noted with its path and the system's reason.
 // Nothing a writer does can end the process: a throw in a thread without a catch did.
+// An output file of an earlier render, set aside under its own time ("B_2026-11-28_09-45-12.tif") before a new one
+// takes its name (StackOptions::keep_existing). False, with the reason, when it is there and cannot be renamed.
+static bool set_aside(const fs::path& p, std::string& why) {
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return true;
+    char stamp[32] = "earlier";
+    struct _stat64 st {};
+    if (_wstat64(p.c_str(), &st) == 0) {
+        struct tm t {};
+        if (_localtime64_s(&t, &st.st_mtime) == 0) strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &t);
+    }
+    const std::string stem = p.stem().string(), ext = p.extension().string();
+    fs::path to = p.parent_path() / (stem + "_" + stamp + ext);
+    for (int n = 2; n < 100 && fs::exists(to, ec); ++n) to = p.parent_path() / (stem + "_" + stamp + "_" + std::to_string(n) + ext);
+    fs::rename(p, to, ec);
+    if (ec) { why = "the earlier file of that name could not be renamed (" + ec.message() + ")"; return false; }
+    logf("  the earlier %s is kept as %s", p.filename().string().c_str(), to.filename().string().c_str());
+    return true;
+}
+
 static size_t write_outputs(const fs::path& od, const std::vector<std::string>& names, const std::vector<const std::vector<float>*>& imgs,
-                            int ow, int oh, const std::vector<uint8_t>& icc) {
+                            int ow, int oh, const std::vector<uint8_t>& icc, bool keep_existing) {
     std::atomic<size_t> written{0};
     std::vector<std::thread> writers;
     for (size_t j = 0; j < names.size(); ++j)
@@ -122,7 +152,7 @@ static size_t write_outputs(const fs::path& od, const std::vector<std::string>& 
             const std::string path = (od / (names[j] + ".tif")).string();
             std::string why;
             bool ok = false;
-            try { ok = write_tiff_rgb16(path, *imgs[j], ow, oh, icc, &why); }
+            try { ok = (!keep_existing || set_aside(od / (names[j] + ".tif"), why)) && write_tiff_rgb16(path, *imgs[j], ow, oh, icc, &why); }
             catch (const std::bad_alloc&) { why = "out of memory"; }
             catch (const std::exception& e) { why = e.what(); }
             if (ok) { ++written; return; }
@@ -919,7 +949,7 @@ int run_pass1(const Pass1Options& po, Pass1& P) {
         cudaEventRecord(S.done, D.fold_s);
         S.used = true;
         int done = ++frames_done;
-        if (hooks.progress) hooks.progress("pass 1: fold", (double)done / (double)run_paths.size());
+        if (hooks.progress) hooks.progress("pass 1: the focus of every frame", (double)done / (double)run_paths.size());   // (a front end shows these names as they are)
         // live preview: this GPU's best focus measure so far at a fraction of the output grid
         if (hooks.preview && f.dev == devs[0] && (done % hooks.preview_every == 0) && D.bp.tryFlush(hooks) && D.bp.due(hooks.preview_min_ms))
             D.bp.enqueue(D.fold_s, -1, "focus (building)", [&](float* d, cudaStream_t ps, int& pw, int& ph) { fold_focus_preview_kernel(D.st, hooks.preview_down, d, pw, ph, ps); });
@@ -1571,7 +1601,7 @@ static int try_stack(StackOptions& so, int strips) {
         note_fail(Fail::HostMemory, "during the fusion");
         return 4;
     } catch (const std::exception& e) {
-        if (!strstr(e.what(), "memory")) throw;
+        if (!is_oom(e.what())) throw;
         logf("%s", e.what());
         return 4;
     }
@@ -1599,14 +1629,21 @@ int run_stack(StackOptions& so) {
         trim_pools(so.po.opt.devices);
         if (cuda_usable(so)) return false;
         logf("the GPU driver gives no memory back to this process any more (out of page-locked memory): close xLamina, open it again and render once more");
+        note_fail(Fail::GpuFault, "it gives this program no more memory");
         return true;
     };
+    // a fallback is said where the user looks while it happens (Hooks::notice), not only in the log
+    auto notice = [&](const std::string& what) { if (so.hooks.notice) so.hooks.notice(what); };
+    bool quarter = false;   // the depth resolution fell back to 1/4
+    // an attempt that was cancelled may come back as "out of memory" (the pass was stopped half-way): it is a cancel
+    auto cancelled = [&]() { return rc != 0 && rc != 6 && so.hooks.cancelled(); };
     if (so.strips >= 2) {
         rc = try_stack(so, so.strips);
         if (rc == 5) return 2;   // the strip count asked for does not fit the rectangle: an option error, said in the log
     } else {
         g_slices_fit = 1.0;
         rc = try_stack(so, 1);
+        if (cancelled()) { trim_pools(so.po.opt.devices); return 3; }
         if (rc == 4 && dead()) return 1;
         if (rc == 4 && so.strips == 0 && !so.hooks.cancelled()) {
             // strips before a coarser volume: the first count from the share of the volume that fitted, then one more
@@ -1617,40 +1654,50 @@ int run_stack(StackOptions& so) {
             int n = room > ov + 1 ? (int)std::ceil((L - ov) / (room - ov)) : 2;
             for (n = std::clamp(n, 2, 16); n <= 16 && rc == 4 && !so.hooks.cancelled(); ++n) {
                 logf("GPU memory ran short for the whole frame: rendering it in %d strips", n);
+                notice("GPU memory short: rendering in " + std::to_string(n) + " strips");
                 trim_pools(so.po.opt.devices);
                 rc = try_stack(so, n);
+                if (cancelled()) { trim_pools(so.po.opt.devices); return 3; }
                 if (rc == 4 && dead()) return 1;
             }
             if (rc == 5) rc = 4;   // no strip count fits the rectangle: on to the coarser volume
         }
     }
+    if (cancelled()) { trim_pools(so.po.opt.devices); return 3; }
     if (rc == 4 && dead()) return 1;
     if (rc == 4 && so.po.depth_fraction > 0.25) {
         logf("GPU memory ran short at depth resolution %g: rendering again at 1/4", so.po.depth_fraction);
+        notice("GPU memory short: rendering at depth resolution 1/4");
         trim_pools(so.po.opt.devices);
         so.po.depth_fraction = 0.25;
+        quarter = true;
         rc = try_stack(so, so.strips >= 2 ? so.strips : 1);
-        // still short: strips at 1/4 as well (they were only tried at the finer volume), and at the very last the whole
-        // frame without the rule that stops a pass which cannot hold every frame's slice (it runs on one slot then,
-        // slowly, as 1.0.5 did, where the rule had ended the job)
+        // still short: strips at 1/4 as well (they were only tried at the finer volume)
         if (rc == 4 && so.strips == 0 && !dead() && !so.hooks.cancelled()) {
             for (int n = 2; n <= 16 && rc == 4 && !so.hooks.cancelled(); n *= 2) {
                 logf("GPU memory ran short at 1/4 too: rendering it in %d strips", n);
+                notice("GPU memory short: depth resolution 1/4, in " + std::to_string(n) + " strips");
                 trim_pools(so.po.opt.devices);
                 rc = try_stack(so, n);
                 if (rc == 5) { rc = 4; break; }
                 if (rc == 4 && dead()) return 1;
             }
-            if (rc == 4 && !so.hooks.cancelled()) {
-                logf("GPU memory still short: one last attempt on the whole frame, a frame at a time");
-                trim_pools(so.po.opt.devices);
-                so.strips = 1;   // never strips: the pass goes on with what fits
-                rc = try_stack(so, 1);
-                so.strips = 0;
-            }
         }
     }
+    // at the very last the whole frame without the rule that stops a pass which cannot hold every frame's slice (it
+    // runs on one slot then, slowly, as 1.0.5 did, where the rule had ended the job). Also for a render that was at
+    // 1/4 from the start, the default: this attempt used to be reached from the finer volume only
+    if (rc == 4 && so.strips == 0 && !so.hooks.cancelled() && !dead()) {
+        logf("GPU memory still short: one last attempt on the whole frame, a frame at a time");
+        notice("GPU memory short: rendering a frame at a time (slow)");
+        trim_pools(so.po.opt.devices);
+        so.strips = 1;   // never strips: the pass goes on with what fits
+        rc = try_stack(so, 1);
+        so.strips = 0;
+    }
     trim_pools(so.po.opt.devices);
+    if (cancelled()) return 3;
+    if ((rc == 0 || rc == 6) && so.result) so.result->depth_quarter = quarter;
     return rc;
 }
 
@@ -1740,7 +1787,7 @@ static int run_stack_strips(StackOptions& so, int n) {
             ne = NoiseEstimate{};
         }
     } catch (const std::exception& e) {
-        if (!strstr(e.what(), "memory") && !dynamic_cast<const std::bad_alloc*>(&e)) throw;
+        if (!is_oom(e.what()) && !dynamic_cast<const std::bad_alloc*>(&e)) throw;
         logf("strips: no room to measure the noise on the whole frame; the first strip's estimate is used");
         ne = NoiseEstimate{};
     }
@@ -1779,7 +1826,7 @@ static int run_stack_strips(StackOptions& so, int n) {
                     else r = flat_limits(P.dst, po, volume_params(po, P.g), P.g.out_w(), P.g.out_h(), s, flat_lo, flat_hi);
                 }
             } catch (const std::exception& e) {
-                if (!strstr(e.what(), "memory") && !dynamic_cast<const std::bad_alloc*>(&e)) throw;
+                if (!is_oom(e.what()) && !dynamic_cast<const std::bad_alloc*>(&e)) throw;
                 r = 4;
             }
             if (hooks.cancelled()) return 3;
@@ -1888,6 +1935,7 @@ static int run_stack_strips(StackOptions& so, int n) {
         sum.pass1_seconds += res.pass1_seconds; sum.depth_seconds += res.depth_seconds; sum.refine_seconds += res.refine_seconds;
         sum.compose_seconds += res.compose_seconds; sum.finalize_seconds += res.finalize_seconds;
         sum.frames_per_second += res.frames_per_second / n;
+        sum.no_rim_check = sum.no_rim_check || res.no_rim_check;
         if (hooks.preview) {   // the render so far
             size_t jb = std::find(names.begin(), names.end(), "B") - names.begin();
             if (jb >= names.size()) jb = 0;
@@ -1908,6 +1956,7 @@ static int run_stack_strips(StackOptions& so, int n) {
     }
 
     // ---- write, as one render
+    if (hooks.cancelled()) return 3;
     auto t5 = std::chrono::steady_clock::now();
     bool wrote = true;   // false: the outputs exist (the result takes them) but are not in the folder
     if (!so.out.empty() && !(wrote = make_out_dir(so.out))) {}
@@ -1915,7 +1964,7 @@ static int run_stack_strips(StackOptions& so, int n) {
         fs::path od(so.out);
         std::vector<const std::vector<float>*> imgs;
         for (auto& a : acc) imgs.push_back(&a);
-        wrote = write_outputs(od, names, imgs, ow, oh, icc) == names.size();
+        wrote = write_outputs(od, names, imgs, ow, oh, icc, so.keep_existing) == names.size();
         if (so.diagnostics) {   // the stitched maps; the smoothed depth and the flat mask exist per strip only
             write_raw(od / "depth.f32", depth.data(), depth.size());
             write_raw(od / "conf.f32", conf.data(), conf.size());
@@ -1950,6 +1999,7 @@ static int run_stack_strips(StackOptions& so, int n) {
         R.frame_energy = energy;
         R.write_seconds = since(t5);
         R.seconds = since(t_all);
+        R.strips_used = n;
     }
     logf("fusion total %.2f s in %d strips", since(t_all), n);
     if (hooks.progress) hooks.progress("done", 1.0);
@@ -2139,7 +2189,7 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
             logf("depth: %.1f GB volume to the GPU in %.2f s\n", total_gb, since(tu));
             cudaFree(d_stage);
         }
-        stage("depth map: cost volume", 0.15);
+        stage("depth map: comparing the frames", 0.15);
         if (release_volume) { P.V_all.release_async(); P.fm_all.release_async(); }   // lum_all after the depth: it streams from it
         DepthParams dp;
         dp.halo_prior = (float)so.halo_prior;
@@ -2273,6 +2323,8 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
             if (!all) {
                 for (int d : P.devs) rst[d].free_twin();
                 logf("refine: no room on the cards for the rim check; the fine focus runs without it\n");
+                if (so.result) so.result->no_rim_check = true;
+                if (hooks.notice) hooks.notice("GPU memory short: fine focus without its rim check");
             }
             CK(cudaSetDevice(P.devs.back()));
         }
@@ -2420,7 +2472,7 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
     if (so.result) so.result->compose_seconds = since(t3);
     if (hooks.preview) { std::vector<float> small; int pw, ph; downsample_preview(b_img, ow, oh, hooks.preview_down, small, pw, ph); hooks.preview("B", small.data(), pw, ph); }
     if (hooks.cancelled()) return 3;   // (	op frees the guide and the stream)
-    stage("finalize", 0.0);
+    stage("finishing the outputs", 0.0);
 
     // ---- finalize (the noise estimate was taken before the depth stage)
     auto t4 = std::chrono::steady_clock::now();
@@ -2463,6 +2515,8 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
     }
 
     // ---- write
+    // (a render cancelled during the last stage writes nothing: its files would replace the last finished render's)
+    if (hooks.cancelled()) return 3;
     auto t5 = std::chrono::steady_clock::now();
     bool wrote = true;   // false: the outputs exist (the result holds them) but are not in the folder
     if (!out.empty() && !(wrote = make_out_dir(out))) {}
@@ -2480,7 +2534,7 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
         wnames.push_back(F.names[i]);
         wimgs.push_back(img);
     }
-    const size_t written = write_outputs(od, wnames, wimgs, ow, oh, icc);
+    const size_t written = write_outputs(od, wnames, wimgs, ow, oh, icc, so.keep_existing);
     wrote = written == wnames.size();
     if (so.diagnostics) {   // the CLI's raw maps for analysis scripts and hash checks; the GUI writes none
         write_raw(od / "depth.f32", R.depth_s.data(), R.depth_s.size());
@@ -2639,7 +2693,21 @@ int run_sweep(const StackOptions& base, const std::vector<SweepVariant>& variant
         auto t_g = std::chrono::steady_clock::now();
         Pass1 P;
         struct FreeState { FoldState& s; ~FreeState() { s.free(); } } free_state{P.dst};
-        if (int r = run_pass1(po, P)) {
+        // memory that runs out in one group or variant ends that one, not the sweep (run_stack's attempts have the
+        // same guard in try_stack): the variants that follow may be smaller
+        auto guarded = [&](const std::function<int()>& f) -> int {
+            try { return f(); }
+            catch (const std::bad_alloc&) { logf("sweep: the PC's memory (RAM) ran out"); note_fail(Fail::HostMemory, "during the sweep"); return 4; }
+            catch (const std::exception& e) {
+                if (!is_oom(e.what())) throw;
+                logf("sweep: %s", e.what());
+                return 4;
+            }
+        };
+        if (int r = guarded([&] { return run_pass1(po, P); })) {
+            if (base.hooks.cancelled()) return 3;
+            cudaGetLastError();
+            trim_pools(base.po.opt.devices);
             logf("sweep: pass 1 of group %zu failed (rc %d)%s", gi + 1, r, r == 4 ? "; out of GPU memory: put --depth-fraction 0.25 in those variants" : "");
             for (size_t i = 0; i < prep.size(); ++i)
                 if (prep[i].key == groups[gi]) { done.push_back({variants[i].name, prep[i].so.out, prep[i].note, (int)gi + 1, r, 0.0, -1.0}); ++failed; ++vi; }
@@ -2661,8 +2729,9 @@ int run_sweep(const StackOptions& base, const std::vector<SweepVariant>& variant
             logf("sweep: %s  [%s]", variants[i].name.c_str(), prep[i].note.empty() ? "base" : prep[i].note.c_str());
             StackOptions::Result res;   // the B stays in memory for the change measure (the TIFFs are written as usual)
             so.result = &res;
-            int rc = fuse_from_pass1(so, P, false, t_v, &noise);
-            if (rc) ++failed;
+            int rc = guarded([&] { return fuse_from_pass1(so, P, false, t_v, &noise); });
+            if (rc && base.hooks.cancelled()) return 3;
+            if (rc) { ++failed; cudaGetLastError(); }
             double change = -1.0;
             if (rc == 0) {
                 auto it = std::find(res.names.begin(), res.names.end(), "B");
@@ -2741,7 +2810,7 @@ int run_region(const StackOptions& base, const StackOptions::Result& whole, std:
         try { return fn(); }
         catch (const std::bad_alloc&) { logf("region: the PC's memory (RAM) ran out"); return 4; }
         catch (const std::exception& e) {
-            if (!strstr(e.what(), "memory")) throw;
+            if (!is_oom(e.what())) throw;
             logf("%s", e.what());
             return 4;
         }
@@ -3248,11 +3317,23 @@ int run_align(AlignOptions& ao, AlignOut& A) {
         int bestn = 0;
         for (auto& [sz, n] : sizes) if (n > bestn) { best = sz; bestn = n; }
         std::vector<fs::path> keep;
+        A.rejected.clear();
         for (size_t i = 0; i < paths.size(); ++i) {
-            if (infos[i].ok() && infos[i].width == best.first && infos[i].height == best.second) keep.push_back(paths[i]);
-            else logf("  skipping %s (%s)", paths[i].filename().string().c_str(),
-                      infos[i].ok() ? (std::to_string(infos[i].width) + " x " + std::to_string(infos[i].height) + ", not the stack's size").c_str()
-                                    : infos[i].error.c_str());
+            if (infos[i].ok() && infos[i].width == best.first && infos[i].height == best.second) { keep.push_back(paths[i]); continue; }
+            const std::string why = infos[i].ok() ? std::to_string(infos[i].width) + " x " + std::to_string(infos[i].height) + ", not the stack's size (" +
+                                                        std::to_string(best.first) + " x " + std::to_string(best.second) + ")"
+                                                  : infos[i].error;
+            logf("  %s %s (%s)", ao.paths.empty() ? "skipping" : "cannot stack", paths[i].filename().string().c_str(), why.c_str());
+            if (!ao.paths.empty()) A.rejected.push_back({(int)i, why});
+        }
+        // A folder is searched for its frames, and what is not one is left out. A list is the stack as it was asked for:
+        // a frame of it that has gone, is being written again or was exported at another size since the list was made
+        // ends the job here, by name. (It was left out with a log line, and the render finished one frame short.)
+        if (!A.rejected.empty()) {
+            logf("failed: %zu of the %zu frames cannot be stacked (the first: %s)", A.rejected.size(), paths.size(),
+                 paths[A.rejected.front().index].filename().string().c_str());
+            note_fail(Fail::FramesUnusable, paths[A.rejected.front().index].filename().string() + ": " + A.rejected.front().why);
+            return 1;
         }
         paths.swap(keep);
     }
@@ -3545,7 +3626,17 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     }
 
     // ---- global solve, reference, geometry
-    A.G = solve_global(N, results);
+    try {
+        A.G = solve_global(N, results);
+    } catch (const std::runtime_error& e) {
+        // the solver names a frame by its place in the stack, counted from 0: say which file that is
+        std::string m = e.what();
+        const size_t at = m.find("frame ");
+        const int k = at == std::string::npos ? -1 : atoi(m.c_str() + at + 6);
+        if (at != std::string::npos && k >= 0 && k < N)
+            m = paths[k].filename().string() + " (frame " + std::to_string(k + 1) + " of " + std::to_string(N) + ") has no usable pair connecting it to the stack";
+        throw std::runtime_error(m);
+    }
     std::vector<std::complex<double>> z0 = A.G.z, tf(N);
     for (int k = 0; k < N; ++k) tf[k] = {A.G.t[k].real() / fx, A.G.t[k].imag() / fy};   // work px -> full-res px
     A.ref = choose_reference(z0, ref_rule);
@@ -3674,13 +3765,15 @@ int run_job(JobOptions& jo, AlignOut& A, Hooks hooks) {
     ao.dust = so.po.dust = use_dust(jo, ao);
     if (int r = run_align(ao, A)) return r;
     if (A.dust) so.po.dust = A.dust;   // the dust map with its depths measured on these frames
-    write_report(ao, A, out);
     so.po.paths = A.paths;
     so.po.T = A.T;
     apply_row_fixes(so, A);
     so.po.g.x0 = A.rect[0]; so.po.g.y0 = A.rect[1]; so.po.g.x1 = A.rect[2]; so.po.g.y1 = A.rect[3];
     so.out = so.write_outputs ? out : std::string();   // the benchmark computes everything but writes nothing
+    // the report goes into the folder with the outputs it belongs to: written after the alignment, a render that was
+    // cancelled or failed left its report beside an earlier render's TIFFs
     if (int r = run_stack(so)) return r;
+    if (so.write_outputs) write_report(ao, A, out);
     logf("run: %zu frames aligned and stacked in %.2f s -> %s", A.paths.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count(), out.c_str());
     return 0;
@@ -3703,6 +3796,9 @@ int run_sweep_job(JobOptions& jo, const std::vector<SweepVariant>& variants, con
     struct Unlink { FrameCache*& a; FrameCache*& b; bool mine; ~Unlink() { if (mine) a = b = nullptr; } } unlink{ao.cache, so.po.opt.cache, own_cache != nullptr};
     auto t_all = std::chrono::steady_clock::now();
     if (!make_out_dir(out_dir)) return 1;
+    // the folder may hold an earlier sweep: its list goes, so a sweep that ends before its first variant is not
+    // taken for that one
+    { std::error_code ec; fs::remove(fs::path(out_dir) / "sweep.json", ec); }
     ao.max_frames = kMaxFrames;
     ao.dust = so.po.dust = use_dust(jo, ao);
     if (int r = run_align(ao, A)) return r;

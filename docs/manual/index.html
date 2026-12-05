@@ -86,7 +86,7 @@ li.aside { list-style:none; color:var(--dim); }
   <li><b>Tick the outputs</b> you want in the Render panel. <b>B</b> and <b>C</b> are ticked by default.</li>
   <li>Press <b>Render</b> (<kbd>F5</kbd>). The viewer splits in two while it works and shows the stack being built.</li>
   <li><b>Look at the results</b>: the tabs under the viewer switch between the outputs. Wheel to zoom, drag to pan.</li>
-  <li><b>Save as…</b> (<kbd>Ctrl+S</kbd>) writes the image on screen. Every output is also written to <code>&lt;folder&gt;_stacker</code> beside the frames.</li>
+  <li><b>Save as…</b> above the picture (<kbd>Ctrl+S</kbd>) writes the image on screen. Every output is also written to <code>&lt;folder&gt;_stacker</code> beside the frames.</li>
 </ol>
 <figure class="shot" data-img="main" data-cursor="Render" data-marks="Open;Render;panel Frames;view;tab B;group Outputs;group Settings;Compare;Save as;panel Geometry report">
   <ol class="legend">
@@ -97,8 +97,8 @@ li.aside { list-style:none; color:var(--dim); }
     <li><b>Output tabs</b>: one per rendered output; the purple one is on show.</li>
     <li><b>Outputs</b>: the stacking methods to render.</li>
     <li><b>Settings</b>: resolution, reference frame, live view, smoothing, field of view, output folder.</li>
-    <li><b>Compare</b> and <b>Retouch</b>: two images side by side; paint one into the other.</li>
-    <li><b>Save as…</b>: write the image on show.</li>
+    <li><b>Compare</b> and <b>Retouch</b>: two to four images side by side; paint one into the other.</li>
+    <li><b>Save as…</b>, beside them: write the image on show.</li>
     <li><b>Geometry report</b>, <b>Log</b> and <b>Hardware</b> panels.</li>
   </ol>
   <figcaption>The main window after a render. Click any picture in this manual to see it at full size; point at a line of its list to see where that item is.</figcaption>
@@ -117,6 +117,8 @@ li.aside { list-style:none; color:var(--dim); }
   <li>The frames' colour profile (for example Adobe RGB) is kept in the outputs and used for display.</li>
   <li>Frames smaller than 64 x 64 px are refused.</li>
   <li>The orientation flag of a camera held upright is not applied: such a stack comes out on its side and can be turned afterwards.</li>
+  <li>A ticked frame that cannot be opened when Render is pressed (deleted, on a drive that is gone, still being exported, exported again at another size) stops the render before it starts. The frames are named, unticked and shown grey; press Render again to stack the others, or put the files back and tick them.</li>
+  <li>Opening another stack closes the one that is open. xLamina asks first when that would lose something: a render that is in no file, unsaved retouching, or a list with frames unticked or moved.</li>
 </ul>
 <p>Frames are read once and kept in memory while they fit (up to 60 % of the machine's RAM), so a second render of the same folder starts at once. A fast SSD is enough; a RAM disk gives no extra speed.</p>
 </section>
@@ -178,11 +180,12 @@ li.aside { list-style:none; color:var(--dim); }
     <li><b>Lock scale</b>: checked = no change of scale is applied between frames. Use it with telecentric objectives.</li>
     <li><b>Live view</b>: the resolution of the two panes shown while rendering. See <a href="#rendering">While it renders</a>.</li>
     <li><b>Smoothing (C)</b>: how much of C's weak detail is taken from B instead. 0 = the raw selection (noisiest), 2 = the default, 3 = the same as Cn.</li>
-    <li><b>Field of view</b>: the width of one frame in mm. Optional; it gives the geometry report its µm/px and the saved file name its field of view.</li>
+    <li><b>Field of view</b>: the width of one frame in mm, to four decimals. Optional; it gives the scale bar, the measured lengths, the geometry report's µm/px and the saved file name its field of view. It is kept for each folder: a folder opened for the first time starts at "unknown", with a <b>Last: … mm</b> button beside it that takes over the value last used.</li>
     <li><b>Output folder</b>: where the files are written, <code>&lt;folder&gt;_stacker</code> beside the frames unless you type another or choose one with <b>Browse…</b>. The choice applies to this stack; the next folder opened starts at its own <code>_stacker</code> again.</li>
   </ol>
 </figure>
 <p><b>Render &gt; Reset settings to defaults</b> puts the panel back as installed. With <a href="#developer">Developer controls</a> on, the panel also shows Radius (C), Radius (B) and the Advanced group.</p>
+<p>The mouse wheel changes a setting only after that setting was clicked. With the pointer merely over a list or a number, the wheel scrolls the panel.</p>
 </section>
 
 <section id="dust" data-k="dust map sensor dust spots specks trails white background flat field clean remove">
@@ -225,8 +228,8 @@ li.aside { list-style:none; color:var(--dim); }
   <ol class="legend">
     <li><b>Left pane</b>: each frame as it is processed, in stack order. Raw while reading, so the stack's wobble is visible, then warped onto the output grid.</li>
     <li><b>Right pane</b>: what is being built. First the detail map (forwards through the stack), then the depth map (backwards), then the composition (forwards).</li>
-    <li><b>Progress</b>: the stage and the time so far.</li>
-    <li><b>Cancel</b> (<kbd>Esc</kbd>) stops the render.</li>
+    <li><b>Progress</b>: the stage and the time so far. When the graphics card's memory runs short the render goes on in strips, or at a coarser depth resolution, and says so here, in the Done line and in the name Save as offers (<code>_3strips</code>, <code>_depth4</code>).</li>
+    <li><b>Cancel</b> (<kbd>Esc</kbd>) stops the render. A cancelled render writes no files.</li>
     <li><b>Live view</b>: Off (fastest), Low, Medium (default), High, or Full. Full shows only the part the view is zoomed on, at the screen's resolution.</li>
     <li>The status bar names the frame on screen.</li>
   </ol>
@@ -259,7 +262,7 @@ li.aside { list-style:none; color:var(--dim); }
 <figure class="shot" data-img="measure" data-cursor="Measure" data-marks="Measure;@0.49,0.335;@0.31,0.72;row Field of view">
   <ol class="legend">
     <li><b>Measure</b> (<kbd>M</kbd>, or View &gt; Measure): while it is on, dragging on the image draws a line instead of panning.</li>
-    <li>Each line carries its length. The lines stay at their places in the image when you zoom, pan or change tabs.</li>
+    <li>Each line carries its length. The lines stay at their places on the specimen when you zoom, pan, change tabs or go from an output to a frame and back.</li>
     <li>The <b>scale bar</b>: a round length near a fifth of the view's width. It follows the zoom, and is shown in the live view while rendering as well. View &gt; Scale bar hides it.</li>
     <li>Both come from <b>Field of view</b>: the width of one whole frame. While it is "unknown" there is no scale bar and lengths are in pixels. The units can be changed: see <a href="#measuring">Units</a> below.</li>
   </ol>
@@ -303,12 +306,12 @@ li.aside { list-style:none; color:var(--dim); }
 
 <section id="saving" data-k="save as export tiff jpeg png 16-bit file name output folder report.json list.txt stack.txt written files">
 <h2>Saving and the files written</h2>
-<p><b>Save as…</b> (<kbd>Ctrl+S</kbd>) writes the image on show:</p>
+<p><b>Save as…</b>, beside Compare and Retouch above the picture (<kbd>Ctrl+S</kbd>), writes the image on show:</p>
 <ul>
   <li><b>16-bit TIFF</b> with the frames' colour profile,</li>
   <li><b>JPEG</b> at 100 % quality, or <b>PNG</b>: the image as displayed (sRGB, 8 bits).</li>
 </ul>
-<p>The suggested name carries the render's finish time and settings, for example <code>B_2026-11-08_14-15-27_bicubic_s2_c32_b0_1.49mm.tif</code>: output, date and time, interpolation, smoothing, C radius, B radius, and the output's field of view. <code>_rs</code> or <code>_band</code> is added while a rolling-shutter correction is on.</p>
+<p>The suggested name carries the render's finish time and settings, for example <code>B_2026-11-08_14-15-27_bicubic_s2_c32_b0_1.49mm.tif</code>: output, date and time, interpolation, smoothing, C radius, B radius, and the output's field of view. <code>_half</code> marks a half-resolution render; <code>_rs</code> or <code>_band</code> is added while a rolling-shutter correction is on. If the file cannot be written, a box says why.</p>
 <p>Every render also writes to the output folder (<code>&lt;folder&gt;_stacker</code> unless you set another):</p>
 <table>
   <tr><th>File</th><th>Holds</th></tr>
@@ -316,7 +319,15 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><code>report.json</code></td><td>The geometry report: every frame's transform, the reference frame, the crop, µm/px.</td></tr>
   <tr><td><code>list.txt</code>, <code>stack.txt</code></td><td>The frame list with its transforms and the render's settings, for the command line.</td></tr>
 </table>
-<p><b>File &gt; Open output folder</b> (<kbd>Ctrl+Shift+O</kbd>) opens it in Explorer.</p>
+<p>These files have the same names for every render. When the folder already holds <code>B.tif</code> or <code>C.tif</code> from an earlier render, xLamina asks before the render starts:</p>
+<table>
+  <tr><th>Answer</th><th>What happens</th></tr>
+  <tr><td><b>Keep the earlier ones</b></td><td>Each earlier file is renamed with its own time, for example <code>B_2026-11-28_09-45-12.tif</code>, just before the new one is written.</td></tr>
+  <tr><td><b>Replace them</b></td><td>The new files take their place.</td></tr>
+  <tr><td><b>Cancel</b></td><td>No render.</td></tr>
+</table>
+<p>Tick <b>Do the same from now on</b> to make the answer the rule; <b>File &gt; Preferences &gt; General &gt; Earlier output files</b> changes it back. A render that is cancelled or fails changes nothing in the folder. A batch keeps the earlier files.</p>
+<p><b>File &gt; Open output folder</b> (<kbd>Ctrl+E</kbd>) opens it in Explorer.</p>
 </section>
 
 <section id="compare" data-k="compare window two-up panes three four 3 4 side by side flip space difference highlight orange comparison image other stacker stack vertically align offset recenter centre center shifted crop scale line up another program">
@@ -337,6 +348,7 @@ li.aside { list-style:none; color:var(--dim); }
   </ol>
 </figure>
 <p>The first column of the list holds the tick boxes for <a href="#composite">Make composite</a>. The second toolbar row is <a href="#retouch">Retouch</a>, the third <a href="#refine">Refine</a>.</p>
+<p>A render that finishes while the window is open joins the list at once. The outputs of the render before it stay, under their name with that render's time: <i>B (14:15:27)</i>. Those of the two renders before the current one are kept.</p>
 <p>Each row has its own colour: blue for comparing, purple for Retouch, green for Refine. A row is faint as a rule and strong while its mode is on: Retouch switched on, or a region tool in use. A button that is on is filled with the row's colour.</p>
 <h3>Three or four panes</h3>
 <p>The box beside Stack vertically sets the number of panes: 2, 3 or 4. Three stand side by side; four are two rows of two.</p>
@@ -344,7 +356,7 @@ li.aside { list-style:none; color:var(--dim); }
   <li>Every pane has its own picker above it.</li>
   <li>A click in the list fills the right pane. With three or four panes it fills the pane you clicked last: its picker is outlined. A double-click always fills the left pane.</li>
   <li><kbd>PgUp</kbd> / <kbd>PgDn</kbd> step that same pane through the list.</li>
-  <li>While retouching, the left pane is the result and the outlined pane is the one painted from: it has a faint frame, and <i>(source)</i> after its name. Click in another pane to paint from that one instead. The strokes made so far are kept; Undo no longer reaches them.</li>
+  <li>While retouching, the left pane is the result and the outlined pane is the one painted from: it has a faint frame, and <i>(source)</i> after its name. Click in another pane to paint from that one instead. The strokes made so far are kept, and Undo still reaches them.</li>
   <li>Flip, Align and Difference work on the first two panes.</li>
 </ul>
 <h3>Align: an image of another crop or scale</h3>
@@ -380,15 +392,16 @@ li.aside { list-style:none; color:var(--dim); }
     <li><b>Retouch</b> on.</li>
     <li><b>Size</b>: the brush radius in image pixels. Also <kbd>[</kbd> and <kbd>]</kbd>, or <kbd>Ctrl</kbd> + wheel.</li>
     <li><b>Hardness</b>: the share of the radius painted at full strength; the rest fades out.</li>
-    <li><b>Show mask</b> (<kbd>M</kbd>): tints the painted pixels green.</li>
-    <li><b>Undo</b> (<kbd>Ctrl+Z</kbd>): the last stroke.</li>
-    <li><b>Reset</b>: drop every stroke.</li>
+    <li><b>Show mask</b> (<kbd>Shift+M</kbd>): tints the painted pixels green.</li>
+    <li><b>Undo</b> (<kbd>Ctrl+Z</kbd>): the last stroke, up to 40 back for each image painted from. Past the first stroke painted from the image on the right, the image painted from before comes back there, with its strokes.</li>
+    <li><b>Reset</b>: takes every stroke away, whichever image it was painted from. It asks first; regions rendered again stay.</li>
     <li><b>Save result…</b> (<kbd>Ctrl+S</kbd>): a 16-bit TIFF with the frames' colour profile, which also joins the list. The name offered is the image's with <i>_retouched</i>, and the field of view after it when it is known (<i>_1.46mm</i>), as Save as writes it.</li>
     <li><b>Result</b> (left): the left button paints, the middle or right button pans. The cursor shows where a stroke would start.</li>
     <li><b>Source</b> (right): pick another image here at any time to paint from it.</li>
   </ol>
 </figure>
-<p>Hold <kbd>Space</kbd> to see the source in the result pane. The painting is done on the 16-bit data, not on the screen image.</p>
+<p>Hold <kbd>Space</kbd> to see the source in the result pane. The painting is done on the 16-bit data, not on the screen image: an output's data come from the render itself, a file's from the file. An image that is in memory at 8 bits only says so when Retouch is switched on. An image in another colour space than the result (another program's sRGB file, say) is converted before it is painted from.</p>
+<p>Leaving Retouch, picking another image to retouch, or closing the window drops what is not saved: xLamina asks first and names it (strokes, regions rendered again, regions only marked). Closing the window ends Retouch.</p>
 <p>To retouch another image, pick it for the left pane (its picker, or a double-click in the list): the retouch moves to it. With unsaved strokes or regions xLamina asks first.</p>
 <h3>Clone: copy from another place of the image</h3>
 <p>For a dust speck or a stray mark that is in every output: the brush copies a clean place of the result itself over it.</p>
@@ -477,7 +490,7 @@ li.aside { list-style:none; color:var(--dim); }
   <li>Mark a region a little larger than the fault, so its edge lies where the old and the new image agree.</li>
   <li>Mark regions on the left pane, or on another pane that shows an image of the same size.</li>
   <li>Regions are laid into the retouch result: Retouch switches on with the first region, and the brush can paint over a region afterwards. While a region tool is on, the left button marks regions; switch the tool off to paint.</li>
-  <li>What the strengths change depends on the render's Depth resolution: at 1/2 or Full, how weak a detail may be and still set the depth; at 1/4, how far the fine focus searches (2, 3 and 5 times the Refine range).</li>
+  <li>What the strengths change depends on the render's Depth resolution: at 1/2 or Full, how weak a detail may be and still set the depth; at 1/4, how far the fine focus searches (2, 3 and 5 times the Fine focus range).</li>
   <li>Refine works on the outputs of the last render. After another render, or another folder, press Compare again and mark the regions on the new output.</li>
   <li>The strengths act on the depth map, so they change B most; the pyramid outputs (C, CBn and the others) change where they take from B or follow its depth.</li>
   <li>If a region shows no change at any strength, the fault has another cause: see <a href="#fixing">Fixing image problems</a>, or paint C into B there with <a href="#retouch">Retouch</a>.</li>
@@ -531,13 +544,14 @@ li.aside { list-style:none; color:var(--dim); }
 <section id="prefs" data-k="preferences options theme dark light interpolation bicubic lanczos bilinear soft frame cutoff rolling shutter warp led banding flicker updates developer reset gpu streams reader threads resident memory performance system">
 <h2>Preferences</h2>
 <p><b>File &gt; Preferences…</b> (<kbd>Ctrl+,</kbd>).</p>
-<figure class="shot mid" data-img="prefs_general" data-cursor="Correct rolling-shutter warp" data-marks="row Theme;row Interpolation;row Soft frame below;Correct rolling-shutter warp;Correct LED banding;row Updates;row Developer;Reset all settings to the defaults">
+<figure class="shot mid" data-img="prefs_general" data-cursor="Correct rolling-shutter warp" data-marks="row Theme;row Interpolation;row Soft frame below;Correct rolling-shutter warp;Correct LED banding;row Earlier output files;row Updates;row Developer;Reset all settings to the defaults">
   <ol class="legend">
     <li><b>Theme</b>: Dark, Light, or the system's.</li>
     <li><b>Interpolation</b>: how frames are resampled when aligned. Bicubic is the default. Lanczos 3 keeps about 1 % more fine detail, Lanczos 8 about 3 % for a few seconds more. Bilinear is softest and fastest.</li>
     <li><b>Soft frame below</b>: a frame is flagged soft (amber) when its focus energy is under this share of its neighbours'. Default 0.90. Changing it re-flags the last render at once.</li>
     <li><b>Correct rolling-shutter warp</b>: checked (default) = each frame's rows are shifted back by the displacement the alignment measured, which removes doubled edges. Unchecked = no correction.</li>
     <li><b>Correct LED banding</b>: checked = each frame's rows are divided by the brightness ripple LED flicker left across them. Unchecked (default) = no correction.</li>
+    <li><b>Earlier output files</b>: what a render does with <code>B.tif</code>, <code>C.tif</code> … of an earlier render in its output folder: ask (default), keep them renamed with their time, or replace them. See <a href="#saving">Saving</a>.</li>
     <li><b>Updates</b>: see <a href="#updates">Updates</a>.</li>
     <li><b>Developer controls</b>: see <a href="#developer">Developer controls</a>.</li>
     <li><b>Reset all settings</b>.</li>
@@ -607,8 +621,8 @@ li.aside { list-style:none; color:var(--dim); }
 <table>
   <tr><th>Setting</th><th>Default</th><th>Larger</th><th>Smaller</th></tr>
   <tr><td>Depth resolution</td><td>1/4 of the sensor</td><td>1/2: fine detail behind crystals is kept, broad faint detail beside them is lost. More time and graphics memory (about 6 GB for 200 full frames). Full is for small stacks only.</td><td>1/4: broad faint detail beside crystals is kept. Fastest.</td></tr>
-  <tr><td>Refine range</td><td>12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals to what is behind.</td><td>Fewer arcs, a wider band. 0 = no fine focus. auto = a fifth of the stack (12 to 60).</td></tr>
-  <tr><td>Refine window</td><td>9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
+  <tr><td>Fine focus range</td><td>12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals to what is behind.</td><td>Fewer arcs, a wider band. 0 = no fine focus. auto = a fifth of the stack (12 to 60).</td></tr>
+  <tr><td>Fine focus window</td><td>9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td>Edge fade</td><td>5 px</td><td>Softer transitions where neighbouring pixels come from different frames.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>
 </table>
 </section>
@@ -687,7 +701,7 @@ li.aside { list-style:none; color:var(--dim); }
 <p><b>Run sweep…</b> at the bottom of the Render panel, or <b>Compare &gt; Run sweep…</b> (<kbd>Ctrl+Shift+R</kbd>), renders B several times, each with one setting changed from the Render panel's, over a single alignment. The compare window then opens with the variants listed by how much they differ from the base, so the first rows are the ones worth looking at.</p>
 <figure class="shot mid" data-img="sweep" data-cursor="Run sweep" data-marks="group Set;@0.5,0.42;Run sweep">
   <ol class="legend">
-    <li><b>Quick</b>: 8 variants: the other depth resolution (1/4 or 1/2), the fine focus's range halved and doubled, its window doubled, Radius (C) halved and doubled, Radius (B) at two values. <b>Thorough</b> adds 6: depth resolution Full, fine focus off, three times the range, half the window, Radius (C) 0, a larger Radius (B).</li>
+    <li><b>Quick</b>: 9 renders: the panel's own B (the base), and 8 variants of it: the other depth resolution (1/4 or 1/2), the fine focus's range halved and doubled, its window doubled, Radius (C) halved and doubled, Radius (B) at two values. <b>Thorough</b> adds 6: depth resolution Full, fine focus off, three times the range, half the window, Radius (C) 0, a larger Radius (B).</li>
     <li>The output folder. Each variant writes its own subfolder there.</li>
     <li><b>Run sweep</b>.</li>
   </ol>
@@ -714,9 +728,11 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><kbd>F5</kbd> or <kbd>Ctrl+R</kbd></td><td>Render</td></tr>
   <tr><td><kbd>Esc</kbd></td><td>Cancel the render</td></tr>
   <tr><td><kbd>Ctrl+S</kbd></td><td>Save as…</td></tr>
-  <tr><td><kbd>Ctrl+Shift+O</kbd></td><td>Open output folder</td></tr>
+  <tr><td><kbd>Ctrl+E</kbd></td><td>Open output folder</td></tr>
   <tr><td><kbd>PgDn</kbd> / <kbd>PgUp</kbd></td><td>Next / previous output tab</td></tr>
   <tr><td><kbd>Ctrl+0</kbd> / <kbd>Ctrl+1</kbd></td><td>Fit / 1:1</td></tr>
+  <tr><td><kbd>M</kbd></td><td>Measure on or off</td></tr>
+  <tr><td><kbd>Backspace</kbd></td><td>Remove the last measured line</td></tr>
   <tr><td><kbd>Ctrl+2</kbd></td><td>Compare window (Compare)</td></tr>
   <tr><td><kbd>Ctrl+I</kbd></td><td>Add comparison image</td></tr>
   <tr><td><kbd>Ctrl+Shift+B</kbd></td><td>Batch render</td></tr>
@@ -734,9 +750,15 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><kbd>PgDn</kbd> / <kbd>PgUp</kbd></td><td>Step the right pane through the list</td></tr>
   <tr><td><kbd>R</kbd></td><td>Retouch</td></tr>
   <tr><td><kbd>[</kbd> <kbd>]</kbd> or <kbd>Ctrl</kbd> + wheel</td><td>Brush size</td></tr>
-  <tr><td><kbd>M</kbd></td><td>Show mask</td></tr>
+  <tr><td><kbd>Shift+M</kbd></td><td>Show mask</td></tr>
   <tr><td><kbd>C</kbd>, then <kbd>Alt</kbd> + click</td><td>Clone, and the place to copy from</td></tr>
+  <tr><td><kbd>H</kbd></td><td>Frame here: click a spot for the frame that is sharpest there</td></tr>
+  <tr><td><kbd>Delete</kbd></td><td>Remove the selected region (Refine)</td></tr>
   <tr><td><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+S</kbd></td><td>Undo a stroke / save the result</td></tr>
+  <tr><td><kbd>M</kbd></td><td>Measure on or off</td></tr>
+  <tr><td><kbd>Backspace</kbd></td><td>Remove the last measured line</td></tr>
+  <tr><td><kbd>Ctrl+0</kbd> / <kbd>Ctrl+1</kbd></td><td>Fit / 1:1</td></tr>
+  <tr><td><kbd>F1</kbd></td><td>The manual's pages on this window</td></tr>
 </table>
 <table>
   <tr><th>Mouse in a viewer</th><th></th></tr>
@@ -772,12 +794,12 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td>A pale or dark outline running beside a strong edge, a few pixels away from it</td><td>A frame slightly out of focus draws a rim beside every bright edge. Taken from frames far from the edge's own depth, the rim looks like an outline.</td><td>Raise <b>Radius (C)</b> (32, then 48 or 64): it also cleans B. CBn or Cx in place of C. An outline inside a bright crystal face stays: Retouch it from the output that does not show it.</td></tr>
   <tr><td>Edges drawn twice</td><td>Frames that moved or were shaken while being read out; or the depth solved too coarsely.</td><td>Keep Correct rolling-shutter warp checked (Preferences). Drop the red and violet frames. Set Depth resolution to 1/2 if it is at 1/4.</td></tr>
   <tr><td>A soft patch, or the whole image a little soft</td><td>Frames blurred during the exposure; or the resampling.</td><td>Drop the amber frames. Output at Full resolution. Interpolation Lanczos 3 or Lanczos 8 (Preferences).</td></tr>
-  <tr><td>B is smooth where C, or the frames, show faint detail: fine needles, texture inside a crystal</td><td>B takes one depth per pixel. Where the focus signal is weak it takes the depth of the surroundings, and faint detail at another depth is blended away.</td><td><a href="#refine">Refine</a> the region. Retouch: paint C into B there. For the whole image: the other Depth resolution (1/2 and 1/4 lose faint detail in different places), Refine range 24, Edge fade 3.</td></tr>
+  <tr><td>B is smooth where C, or the frames, show faint detail: fine needles, texture inside a crystal</td><td>B takes one depth per pixel. Where the focus signal is weak it takes the depth of the surroundings, and faint detail at another depth is blended away.</td><td><a href="#refine">Refine</a> the region. Retouch: paint C into B there. For the whole image: the other Depth resolution (1/2 and 1/4 lose faint detail in different places), Fine focus range 24, Edge fade 3.</td></tr>
   <tr><td>C is grainy in flat areas</td><td>C takes the strongest detail at every point, and in a flat area the strongest thing is noise.</td><td>Raise <b>Smoothing (C)</b> (2, then 3). Cn or CBn. B.</td></tr>
   <tr><td>A glow or haze around bright highlights in C</td><td>A highlight far out of focus is a large bright disc, and C takes it as coarse detail.</td><td>Cx. Cg, then Cg2. B.</td></tr>
   <tr><td>Glints or specks in C that belong to another depth</td><td>C chose them from a frame far from the surface they lie on.</td><td>CBn. Cd.</td></tr>
   <tr><td>Rings, steps or blotches in the out-of-focus background of B</td><td>The background has no sharp frame, so its depth wanders through the stack.</td><td>B blends over a wide area where there is no detail, which hides most of them. Raise Edge fade. Retouch what is left.</td></tr>
-  <tr><td>A blurred band of background beside a sharp crystal in B</td><td>Close to a crystal the background is given the crystal's frame, in which the background is out of focus.</td><td>Refine range 24, then up to 60 (it may draw arcs around crystals). The other Depth resolution. Retouch what is left.</td></tr>
+  <tr><td>A blurred band of background beside a sharp crystal in B</td><td>Close to a crystal the background is given the crystal's frame, in which the background is out of focus.</td><td>Fine focus range 24, then up to 60 (it may draw arcs around crystals). The other Depth resolution. Retouch what is left.</td></tr>
   <tr><td>Hard steps in B where two areas meet</td><td>Edge fade set too low.</td><td>Raise Edge fade (5, then 8).</td></tr>
   <tr><td>Horizontal bands of brightness</td><td>LED flicker during the sensor's readout.</td><td>Check Correct LED banding (Preferences).</td></tr>
   <tr><td>Short dark trails or specks, the same in every stack</td><td>Dust on the sensor, drawn out by the alignment.</td><td><a href="#dust">Dust map</a>.</td></tr>
@@ -792,8 +814,8 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><b>Radius (C)</b><br>default 32 px</td><td>Fewer outlines beside strong edges (set it near the distance from the edge to the outline). A small feature close to a stronger edge at another depth is lost.</td><td>Such features are kept; more outlines. 0 = each point chooses alone.</td></tr>
   <tr><td><b>Radius (B)</b><br>default 0 = off</td><td>A strong edge takes more of what is beside it in B's depth; small features near it lose their depth.</td><td>The reverse.</td></tr>
   <tr><td><b>Depth resolution</b><br>default 1/4</td><td>1/2: fine detail behind crystals is kept, broad faint detail beside them is lost. More time and graphics memory. Full only for small stacks.</td><td>1/4: broad faint detail beside crystals is kept. Fastest.</td></tr>
-  <tr><td><b>Refine range</b><br>default 12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals.</td><td>Fewer arcs, a wider band.</td></tr>
-  <tr><td><b>Refine window</b><br>default 9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
+  <tr><td><b>Fine focus range</b><br>default 12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals.</td><td>Fewer arcs, a wider band.</td></tr>
+  <tr><td><b>Fine focus window</b><br>default 9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td><b>Edge fade</b><br>default 5 px</td><td>Softer transitions between frames in B.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>
 </table>
 <p>After experiments, <b>Defaults</b> in the Advanced group and Render &gt; Reset settings to defaults put everything back.</p>
@@ -823,7 +845,11 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td>Raw or DNG files do not open</td><td>Export TIFFs from a raw converter.</td></tr>
   <tr><td>The render failed</td><td>The message says why and what to try; see <a href="#problems">When something goes wrong</a>.</td></tr>
   <tr><td>Out of memory on a smaller PC</td><td>Set Output to Half resolution, untick outputs you do not need, close other programs, and in Preferences &gt; Performance untick "Keep the frames resident in host memory".</td></tr>
-  <tr><td>A very large stack renders in strips</td><td>Expected: when the depth volume does not fit the GPUs the image is rendered in overlapping strips and joined. It takes longer.</td></tr>
+  <tr><td>A very large stack renders in strips</td><td>Expected: when the depth volume does not fit the GPUs the image is rendered in overlapping strips and joined. It takes longer, and the result can be up to 3 px smaller. The progress line says so while it happens, the Done line and the geometry report afterwards.</td></tr>
+  <tr><td>"… ticked frames cannot be stacked"</td><td>Files of the list are gone, unreadable or another size than when the folder was opened. They are unticked and grey now: press Render again, or put the files back and tick them.</td></tr>
+  <tr><td>"The output folder already holds B.tif …"</td><td>See <a href="#saving">Saving</a>: keep the earlier files (renamed with their time) or replace them.</td></tr>
+  <tr><td>Field of view says "unknown" in a new folder</td><td>It is kept per folder. Click <b>Last: … mm</b> beside it to take over the value last used, or type the folder's own.</td></tr>
+  <tr><td>The wheel does not change a setting</td><td>Click the setting first. Without that the wheel scrolls the panel.</td></tr>
   <tr><td>Renders are slower than they were</td><td>Check Preferences &gt; Performance (both GPUs ticked, frames resident) and set Live view to Off; run the Quick benchmark.</td></tr>
   <tr><td>Short dark trails or specks in the result</td><td>Sensor dust: see <a href="#dust">Dust map</a>.</td></tr>
   <tr><td>Doubled edges in the result</td><td>Keep Correct rolling-shutter warp checked; look for red or violet frames and drop them.</td></tr>

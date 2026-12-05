@@ -17,7 +17,10 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QScrollBar>
+#include <QGuiApplication>
+#include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStatusBar>
@@ -55,7 +58,11 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowFlag(Qt::Window);
     setWindowTitle("xLamina — compare");
     setAcceptDrops(true);
-    resize(1500, 900);
+    {   // the first time, inside the screen it opens on (1500 x 900 is more than a laptop's screen; a saved size comes later)
+        const QScreen* sc = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen();
+        const QRect avail = sc ? sc->availableGeometry() : QRect(0, 0, 1500, 900);
+        resize(std::min(1500, avail.width() - 40), std::min(900, avail.height() - 60));
+    }
 
     QToolBar* tb = mainTb_ = addToolBar("Compare");
     tb->setMovable(false);
@@ -209,13 +216,14 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     rb->addSeparator();
     maskAct_ = rb->addAction("Show mask");
     maskAct_->setCheckable(true);
-    maskAct_->setShortcut(QKeySequence("M"));
-    maskAct_->setStatusTip("Tint the painted pixels green (M).");
+    maskAct_->setShortcut(QKeySequence("Shift+M"));   // (M alone is Measure: with both on M, the key did neither)
+    maskAct_->setStatusTip("Tint the painted pixels green (Shift+M).");
     connect(maskAct_, &QAction::toggled, this, [this](bool on) { view_[0]->setMaskShown(on); });
     undoAct_ = rb->addAction("Undo", this, &CompareWindow::retouchUndo);
     undoAct_->setShortcut(QKeySequence::Undo);
     resetAct_ = rb->addAction("Reset", this, &CompareWindow::retouchReset);
-    resetAct_->setStatusTip("Drop every stroke: back to the left pane's original image.");
+    resetAct_->setStatusTip("Take every stroke away, whichever image it was painted from (asked first). Regions rendered again stay.");
+    undoAct_->setStatusTip("Take the last stroke away (Ctrl+Z). Past the first stroke painted from this image, the image painted from before comes back with its strokes.");
     saveAct_ = rb->addAction("Save result…", this, &CompareWindow::retouchSave);
     saveAct_->setShortcut(QKeySequence::Save);
     saveAct_->setStatusTip("Write the retouched image as a 16-bit TIFF with the frames' colour profile, and add it to the list.");
@@ -366,8 +374,21 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     list_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     list_->setToolTip("Click: show in the right pane (with three or four panes: the pane clicked last). Double-click: show in the left pane.\n"
                       "PgUp / PgDown step that pane through the list.");
-    connect(list_, &QTableWidget::cellClicked, this, [this](int row, int col) { if (col != 3) showIn(active_, row); });   // (a tick is not a pick)
-    connect(list_, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) { if (col != 3) pickLeft(row); });
+    // A click fills the active pane; a double-click picks the image for the left pane. Qt sends the click first, so a
+    // double-click changed both panes (and, while retouching, the image painted from): the pane the click filled
+    // goes back to what it showed before the left one is set.
+    connect(list_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        if (col == 3) return;   // (a tick is not a pick)
+        clickRow_ = row;
+        clickPrev_ = sel_[active_];
+        showIn(active_, row);
+    });
+    connect(list_, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
+        if (col == 3) return;
+        if (clickRow_ == row && clickPrev_ >= 0 && clickPrev_ < entries_.size() && clickPrev_ != row && sel_[active_] == row) showIn(active_, clickPrev_);
+        clickRow_ = clickPrev_ = -1;
+        pickLeft(row);
+    });
     connect(list_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* it) {
         if (fillingList_ || !it || it->column() != 3 || it->row() >= entries_.size()) return;
         entries_[it->row()].pick = it->checkState() == Qt::Checked;
@@ -436,6 +457,7 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
         split_->addWidget(w);
         if (p >= 2) w->hide();
         if (p >= 1) pick_[p]->installEventFilter(this);   // its picker, like a click in the pane itself, makes it the pane the list fills
+        if (p == 0) { list_->installEventFilter(this); regionList_->installEventFilter(this); }   // (Space and [ ] while retouching)
     }
     split_->setSizes({1, 1});
     // one pan and zoom for all: every scroll or zoom of one pane is applied to the others on show
@@ -514,20 +536,7 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
         for (int i = 1; i <= n; ++i) { const QPointF q = rt_.last + d * (double(i) / n); if (rt_.cloning) cloneDab(q); else dab(q); }
         rt_.last = p;
     });
-    connect(view_[0], &ImageView::strokeEnd, this, [this] {
-        if (!rt_.on || !rt_.inStroke) return;
-        rt_.inStroke = false;
-        if (rt_.cloning) cloneCommit();
-        else if (rt_.erasing) eraseCommit();
-        if (!rt_.current.r.isEmpty()) {
-            rt_.undo.push_back(std::move(rt_.current));
-            if ((int)rt_.undo.size() > kUndoDepth) { rt_.undo.erase(rt_.undo.begin()); rt_.dropped = true; }   // that stroke stays, past undoing
-            rt_.dirty = true;
-        }
-        rt_.current = Stroke{};
-        undoAct_->setEnabled(!rt_.undo.empty());
-        retouchStatus();
-    });
+    connect(view_[0], &ImageView::strokeEnd, this, [this] { endStroke(); });
     connect(view_[0], &ImageView::brushResized, this, [this](double r) { brushSize_->blockSignals(true); brushSize_->setValue(r); brushSize_->blockSignals(false); retouchStatus(); });
 
     QSplitter* left = new QSplitter(Qt::Vertical);   // the images, and under them the regions once one is marked
@@ -567,10 +576,94 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
 
 CompareWindow::~CompareWindow() { loader_.stop(); }
 
+// The stroke under way is finished: the button was released, or something else happened during the drag (a key that
+// undoes, resets or picks another image to paint from) that must find no stroke half-made.
+void CompareWindow::endStroke() {
+    if (!rt_.on || !rt_.inStroke) return;
+    rt_.inStroke = false;
+    if (rt_.cloning) cloneCommit();
+    else if (rt_.erasing) eraseCommit();
+    if (!rt_.current.r.isEmpty()) {
+        rt_.undo.push_back(std::move(rt_.current));
+        if ((int)rt_.undo.size() > kUndoDepth) { rt_.undo.erase(rt_.undo.begin()); rt_.dropped = true; }   // that stroke stays, past undoing
+        rt_.dirty = true;
+        rt_.countStale = true;
+    }
+    rt_.current = Stroke{};
+    undoAct_->setEnabled(!rt_.undo.empty() || !rt_.layers.empty());
+    retouchStatus();
+}
+
+QString CompareWindow::testState() const {
+    if (!rt_.on) return QString("retouch off | %1").arg(statusBar()->currentMessage());
+    quint64 h = 1469598103934665603ull;   // FNV-1a over the result
+    for (uint16_t v : rt_.res16) { h ^= v; h *= 1099511628211ull; }
+    size_t bytes = 0;
+    for (const Layer& l : rt_.layers) bytes += l.bytes;
+    return QString("result %1 | target %2 <- source %3 | strokes here %4, all %5 | layers %6 (%7 MB) | unsaved %8 | %9")
+        .arg(h, 16, 16, QChar('0')).arg(entries_[rt_.target].name, rt_.source >= 0 ? entries_[rt_.source].name : QString("-")).arg(rt_.undo.size()).arg(strokeCount())
+        .arg(rt_.layers.size()).arg(bytes / 1048576.0, 0, 'f', 1).arg(retouchUnsaved() ? 1 : 0).arg(statusBar()->currentMessage());
+}
+
+QString CompareWindow::testList() const {
+    QStringList rows, panes;
+    int frames = 0;
+    for (const Entry& e : entries_) {
+        if (e.owner) { ++frames; continue; }
+        rows << QString("%1[%2%3]").arg(e.name, e.render ? (e.render == renderId_ ? "this render" : "earlier") : e.fileBacked ? "file" : "memory", e.image.isNull() ? ", no picture" : "");
+    }
+    for (int p = 0; p < nPanes_; ++p) panes << (sel_[p] >= 0 && sel_[p] < entries_.size() ? entries_[sel_[p]].name : QString("-"));
+    return QString("%1 | %2 frame rows | panes: %3 | render %4").arg(rows.join(", ")).arg(frames).arg(panes.join(" / ")).arg(render_ ? "held" : "none");
+}
+
+int CompareWindow::strokeCount() const {
+    size_t n = rt_.undo.size();
+    for (const Layer& l : rt_.layers) n += l.undo.size();
+    return (int)n;
+}
+
+// Is there retouching that would be lost? Not when nothing was changed since the last Save result, and not when
+// every stroke was taken back and no region is laid in: the result is then the image retouching began with.
+bool CompareWindow::retouchUnsaved() const {
+    if (!rt_.on || !rt_.dirty) return false;
+    if (!rt_.undo.empty() || rt_.dropped || rt_.baked || !rt_.layers.empty()) return true;
+    for (const Region& g : regions_) if (g.hasPatch() && g.on) return true;
+    return false;
+}
+
+bool CompareWindow::hasUnsavedRetouch() const { return rt_.on && (retouchUnsaved() || !regions_.empty()); }
+
+bool CompareWindow::confirmLeaveRetouch(const QString& doing) {
+    if (!rt_.on) return true;
+    int laid = 0, marked = 0;
+    for (const Region& g : regions_) (g.hasPatch() && g.on ? laid : marked)++;
+    const bool unsaved = retouchUnsaved();
+    QStringList lose;
+    if (unsaved) {
+        const int n = strokeCount();
+        if (n > 0 || rt_.dropped || rt_.baked) lose << (n > 0 && !rt_.dropped && !rt_.baked ? QString("%1 brush stroke%2").arg(n).arg(n == 1 ? "" : "s") : QString("the brush strokes"));
+        if (laid) lose << QString("%1 region%2 rendered again").arg(laid).arg(laid == 1 ? "" : "s");
+    }
+    if (marked) lose << QString("%1 region%2 marked, not in the image").arg(marked).arg(marked == 1 ? "" : "s");
+    if (lose.isEmpty()) return true;
+    QMessageBox box(QMessageBox::Question, "xLamina",
+                    QString("%1\n\nNot saved, and dropped by that:\n\n  • %2%3").arg(doing, lose.join("\n  • "), unsaved ? QString("\n\nSave result… keeps the retouched image: press Cancel, then save.") : QString()),
+                    QMessageBox::Cancel, this);
+    QPushButton* go = box.addButton("Drop them", QMessageBox::DestructiveRole);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    return box.clickedButton() == go;
+}
+
+// Closing the window ends Retouch, after the question about work that is in no file. (It only hid the window: the
+// retouch stayed on, on its old image, and came back like that at the next Compare or Retouch, whatever had been
+// rendered meanwhile.)
 void CompareWindow::closeEvent(QCloseEvent* e) {
-    if (rt_.on && rt_.dirty) {
-        auto r = QMessageBox::question(this, "xLamina", "The retouch has unsaved strokes. Close anyway?", QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (r != QMessageBox::Yes) { e->ignore(); return; }
+    if (rt_.on) {
+        if (!confirmLeaveRetouch("Close the compare window and leave Retouch?")) { e->ignore(); return; }
+        leaveAsked_ = true;
+        retouchAct_->setChecked(false);   // -> retouchToggle
+        leaveAsked_ = false;
     }
     QSettings s = appSettings();   // the same file as every other setting (it was the registry)
     s.setValue("compare/geometry", saveGeometry());
@@ -1029,14 +1122,11 @@ void CompareWindow::pickLeft(int index) {
     auto back = [this] { QSignalBlocker b(pick_[0]); pick_[0]->setCurrentIndex(sel_[0]); };
     if (index == rt_.target) { back(); return; }
     if (refining_) { back(); refuse("Refine is running: pick another image for the left pane when it has finished."); return; }
-    if (rt_.dirty || !regions_.empty()) {
-        const auto r = QMessageBox::question(this, "xLamina", QString("Retouch %1 instead?\n\nThe unsaved strokes and regions of %2 are dropped. Save result… keeps them: press No, save, and pick again.")
-                                                                  .arg(entries_[index].name, entries_[rt_.target].name), QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (r != QMessageBox::Yes) { back(); return; }
-    }
+    if (!confirmLeaveRetouch(QString("Retouch %1 instead of %2?").arg(entries_[index].name, entries_[rt_.target].name))) { back(); return; }
     const bool clone = cloneAct_->isChecked();
-    rt_.dirty = false;                 // (asked above)
+    leaveAsked_ = true;                // (asked above)
     retouchAct_->setChecked(false);    // -> retouchToggle
+    leaveAsked_ = false;
     if (rt_.on) { back(); return; }
     showIn(0, index);
     if (entries_[index].image.isNull()) { statusBar()->showMessage(QString("%1 is being read: press Retouch (R) when it is on show.").arg(entries_[index].name), 9000); return; }
@@ -1419,7 +1509,8 @@ void CompareWindow::onLoaded(int index, QImage image) {
 void CompareWindow::trimCache() {
     while (recent_.size() > kKeepDecoded) {
         int victim = -1;
-        for (int i : recent_) if (!onShow(i) && i != rt_.target && i != rt_.source) { victim = i; break; }
+        auto layerSource = [this](int i) { for (const Layer& l : rt_.layers) if (l.source == i) return true; return false; };   // Undo may come back to it
+        for (int i : recent_) if (!onShow(i) && i != rt_.target && i != rt_.source && !layerSource(i)) { victim = i; break; }
         if (victim < 0) return;
         recent_.removeAll(victim);
         entries_[victim].image = QImage();
@@ -1429,20 +1520,52 @@ void CompareWindow::trimCache() {
 // ----------------------------------------------------------------------------- retouch
 
 // the 16-bit RGB of an entry: its TIFF when it has one (and the profile for the output), else its 8-bit image x 257
-bool CompareWindow::load16(const Entry& e, std::vector<uint16_t>& out, int& w, int& h, std::vector<uint8_t>* icc) {
+bool CompareWindow::load16(const Entry& e, std::vector<uint16_t>& out, int& w, int& h, std::vector<uint8_t>* icc, QColorSpace* space, bool* eight) {
+    if (eight) *eight = false;
+    if (space) *space = QColorSpace();
+    auto spaceOf = [](const std::vector<uint8_t>& profile) {
+        const QColorSpace cs = profile.empty() ? QColorSpace() : QColorSpace::fromIccProfile(QByteArray((const char*)profile.data(), (int)profile.size()));
+        return cs.isValid() ? cs : QColorSpace(QColorSpace::SRgb);   // a file without a profile is taken for sRGB, as it is shown
+    };
     if (e.px16 && !e.image.isNull() && e.px16->size() == (size_t)e.image.width() * e.image.height() * 3) {   // a frame lined up with the render
         w = e.image.width(); h = e.image.height();
         out = *e.px16;
         if (icc && render_) *icc = render_->result.icc;
+        if (space) *space = space_.isValid() ? space_ : QColorSpace(QColorSpace::SRgb);
         return true;
     }
-    if (!e.path.isEmpty()) {
-        TiffInfo info = tiff_probe(e.path.toStdWString());
+    // an output of the render on show: the render's own data, as it would write it. (The file of that name in the output
+    // folder was read instead: after a render that could not be written, or with this window left open across a
+    // render, that was another render's image under this one's strokes.)
+    if (e.render && render_ && e.render == renderId_) {
+        const auto& R = render_->result;
+        for (size_t i = 0; i < R.names.size(); ++i) {
+            if (QString::fromStdString(R.names[i]) != e.name || R.images[i].size() != (size_t)R.w * R.h * 3) continue;
+            w = R.w; h = R.h;
+            out.resize(R.images[i].size());
+            const float* s = R.images[i].data();
+            for (size_t q = 0; q < out.size(); ++q) out[q] = (uint16_t)(std::min(std::max(s[q], 0.f), 1.f) * 65535.0f + 0.5f);   // as write_tiff_rgb16
+            if (icc) *icc = R.icc;
+            if (space) *space = spaceOf(R.icc);
+            return true;
+        }
+    }
+    QString path = e.path;
+    if (e.render && !path.isEmpty()) {   // an earlier render's output: its file only while that is still the file that render wrote
+        const QFileInfo fi(path);
+        if (!fi.exists() || fi.lastModified() != e.fileTime) {
+            // set aside by a later render under its own time (the engine's keep_existing), or replaced
+            const QString aside = QDir(fi.absolutePath()).filePath(fi.completeBaseName() + "_" + e.fileTime.toString("yyyy-MM-dd_HH-mm-ss") + "." + fi.suffix());
+            path = e.fileTime.isValid() && QFileInfo::exists(aside) ? aside : QString();
+        }
+    }
+    if (!path.isEmpty()) {
+        TiffInfo info = tiff_probe(path.toStdWString());
         if (info.ok() && info.samples >= 3) {
             size_t need = stackcore::tiff_buffer_capacity(info.pixel_bytes()) + stackcore::kReadAlign;
             std::vector<uint8_t> buf(need);
             uint8_t* base = buf.data() + (stackcore::kReadAlign - ((uintptr_t)buf.data() % stackcore::kReadAlign)) % stackcore::kReadAlign;
-            stackcore::TiffRead rd = stackcore::tiff_read_pixels(e.path.toStdWString(), info, base, buf.size() - (base - buf.data()));
+            stackcore::TiffRead rd = stackcore::tiff_read_pixels(path.toStdWString(), info, base, buf.size() - (base - buf.data()));
             if (rd.ok()) {
                 const uint8_t* px = base + rd.data_offset_in_buf;
                 w = (int)info.width; h = (int)info.height;
@@ -1456,11 +1579,17 @@ bool CompareWindow::load16(const Entry& e, std::vector<uint16_t>& out, int& w, i
                     }
                 }
                 if (icc) *icc = info.icc;
+                if (space) *space = spaceOf(info.icc);
+                if (eight) *eight = info.bits != 16;
                 return true;
             }
         }
     }
+    // no 16-bit data to be had: the screen copy, which is 8 bits and sRGB
     if (e.image.isNull()) return false;
+    if (eight) *eight = true;
+    if (space) *space = QColorSpace(QColorSpace::SRgb);
+    if (icc) icc->clear();
     w = e.image.width(); h = e.image.height();
     out.resize((size_t)w * h * 3);
     for (int y = 0; y < h; ++y) {
@@ -1493,7 +1622,7 @@ void CompareWindow::retouchToggle(bool on) {
         rt_ = Retouch{};
         rt_.target = sel_[0];
         int w = 0, h = 0;
-        bool ok = load16(entries_[rt_.target], rt_.tgt16, w, h, &rt_.icc);
+        bool ok = load16(entries_[rt_.target], rt_.tgt16, w, h, &rt_.icc, &rt_.space, &rt_.eight);
         if (ok) {
             rt_.w = w; rt_.h = h;
             rt_.tgtDisp = entries_[rt_.target].image;
@@ -1525,10 +1654,14 @@ void CompareWindow::retouchToggle(bool on) {
         brushSize_->setEnabled(true);
         brushHard_->setEnabled(true);
         retouchStatus();
+        // (it was done without a word: the saved "16-bit" TIFF then held 8-bit data)
+        if (rt_.eight) refuse(QString("%1 is in memory at 8 bits only, so the retouched image will hold 8-bit data. "
+                                      "For the full 16 bits, add its TIFF with Add image… and retouch that.").arg(entries_[rt_.target].name), 12000);
     } else {
-        if (rt_.dirty) {
-            auto r = QMessageBox::question(this, "xLamina", "Leave Retouch and drop the unsaved strokes?", QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (r != QMessageBox::Yes) { retouchAct_->blockSignals(true); retouchAct_->setChecked(true); retouchAct_->blockSignals(false); return; }
+        endStroke();
+        if (!leaveAsked_ && !confirmLeaveRetouch("Leave Retouch?")) {
+            retouchAct_->blockSignals(true); retouchAct_->setChecked(true); retouchAct_->blockSignals(false);
+            return;
         }
         // the regions were laid into this result: they go with it
         if (refining_) emit refineCancelRequested();
@@ -1557,14 +1690,55 @@ void CompareWindow::retouchToggle(bool on) {
 // a new source: the strokes so far are committed to the target (they were painted from the old source)
 bool CompareWindow::retouchSetSource(int index) {
     if (index < 0 || entries_[index].image.isNull()) return false;
+    endStroke();
+    const bool change = rt_.on && rt_.source >= 0 && rt_.source != index;
+    const bool strokes = !rt_.undo.empty() || rt_.dropped;
+    // (the regions being rendered are known by their place in the list, which committing strokes over laid-in
+    // regions changes)
+    if (change && strokes && refining_) {
+        refuse("Refine is running: pick another image to paint from when it has finished.", 8000);
+        return false;
+    }
     std::vector<uint16_t> src;
     int w = 0, h = 0;
-    if (!load16(entries_[index], src, w, h, nullptr)) return false;
+    QColorSpace space;
+    if (!load16(entries_[index], src, w, h, nullptr, &space)) return false;
     if (w != rt_.w || h != rt_.h || entries_[index].image.width() != w || entries_[index].image.height() != h) {
         if (rt_.on) refuse(QString("%1 is not the result's size: the brush paints nothing from it. Pick an output, or one of this stack's frames.").arg(entries_[index].name), 9000);
         return false;
     }
-    if (rt_.on && rt_.source >= 0 && rt_.source != index) retouchBake();
+    // The values painted are the result's own kind: a source in another colour space (another program's sRGB file
+    // into an Adobe RGB render) is converted first. Its numbers went in as they were, with a colour shift.
+    if (space.isValid() && rt_.space.isValid() && space != rt_.space) {
+        try {
+            QImage im(w, h, QImage::Format_RGBX64);
+            if (im.isNull()) throw std::bad_alloc();
+            for (int y = 0; y < h; ++y) {
+                QRgba64* row = reinterpret_cast<QRgba64*>(im.scanLine(y));
+                const uint16_t* s = src.data() + (size_t)y * w * 3;
+                for (int x = 0; x < w; ++x) row[x] = qRgba64(s[x * 3], s[x * 3 + 1], s[x * 3 + 2], 65535);
+            }
+            im.setColorSpace(space);
+            im.convertToColorSpace(rt_.space);
+            for (int y = 0; y < h; ++y) {
+                const QRgba64* row = reinterpret_cast<const QRgba64*>(im.constScanLine(y));
+                uint16_t* s = src.data() + (size_t)y * w * 3;
+                for (int x = 0; x < w; ++x) { s[x * 3] = row[x].red(); s[x * 3 + 1] = row[x].green(); s[x * 3 + 2] = row[x].blue(); }
+            }
+        } catch (const std::bad_alloc&) {
+            if (rt_.on) refuse(QString("%1 is in another colour space than the result, and this PC has no memory to convert it: the brush paints nothing from it.").arg(entries_[index].name), 9000);
+            return false;
+        }
+    }
+    if (change) {
+        // back on the image the strokes before were painted from, with nothing painted since: those strokes are Undo's again
+        if (!strokes && !rt_.layers.empty() && rt_.layers.back().source == index) {
+            retouchUnbake(std::move(src));
+            retouchStatus();
+            return true;
+        }
+        retouchBake();
+    }
     rt_.source = index;
     rt_.src16 = std::move(src);
     rt_.srcDisp = entries_[index].image;
@@ -1572,8 +1746,58 @@ bool CompareWindow::retouchSetSource(int index) {
     return true;
 }
 
+// The strokes painted from the source in use are committed: the result becomes the target, and the mask is empty for
+// the next source. What that changes is kept as a Layer, so Undo and Reset still reach these strokes.
 void CompareWindow::retouchBake() {
-    if (!rt_.undo.empty() || rt_.dropped) rt_.baked = true;   // unsaved work that Undo and Reset no longer reach
+    endStroke();
+    // nothing painted from this source: nothing to commit (and the regions stay in the list, to be switched on and off)
+    if (rt_.undo.empty() && !rt_.dropped) return;
+    {
+        Layer L;
+        L.source = rt_.source;
+        L.dropped = rt_.dropped;
+        const int T = 256;
+        const bool lay = rt_.hasClone();
+        try {
+            for (int ty = 0; ty < rt_.h; ty += T)
+                for (int tx = 0; tx < rt_.w; tx += T) {
+                    const QRect r(tx, ty, std::min(T, rt_.w - tx), std::min(T, rt_.h - ty));
+                    bool touched = false;
+                    for (int y = r.top(); y <= r.bottom() && !touched; ++y) {
+                        const uint8_t* m = rt_.mask.data() + (size_t)y * rt_.w + r.left();
+                        const uint8_t* c = lay ? rt_.ca.data() + (size_t)y * rt_.w + r.left() : nullptr;
+                        for (int x = 0; x < r.width() && !touched; ++x) touched = m[x] || (c && c[x]);
+                    }
+                    if (!touched) continue;
+                    Tile t;
+                    t.r = r;
+                    const size_t n = (size_t)r.width() * r.height();
+                    t.tgt.resize(n * 3); t.disp.resize(n); t.mask.resize(n);
+                    if (lay) t.ca.resize(n);
+                    for (int y = 0; y < r.height(); ++y) {
+                        const size_t at = (size_t)(r.y() + y) * rt_.w + r.x(), row = (size_t)y * r.width();
+                        memcpy(t.tgt.data() + row * 3, rt_.tgt16.data() + at * 3, (size_t)r.width() * 6);
+                        memcpy(t.disp.data() + row, reinterpret_cast<const QRgb*>(rt_.tgtDisp.constScanLine(r.y() + y)) + r.x(), (size_t)r.width() * sizeof(QRgb));
+                        memcpy(t.mask.data() + row, rt_.mask.data() + at, r.width());
+                        if (lay) memcpy(t.ca.data() + row, rt_.ca.data() + at, r.width());
+                    }
+                    L.bytes += n * (6 + sizeof(QRgb) + 1 + (lay ? 1 : 0));
+                    L.tiles.push_back(std::move(t));
+                }
+            for (const Stroke& s : rt_.undo) L.bytes += s.mask.size() + s.ca.size() + s.cl.size() * 2 + s.cd.size() * sizeof(QRgb);
+            L.undo = std::move(rt_.undo);
+            rt_.layers.push_back(std::move(L));
+        } catch (const std::bad_alloc&) {
+            rt_.baked = true;   // no memory to keep the way back: these strokes are past Undo and Reset
+            statusBar()->showMessage("This PC is short of memory: the strokes painted so far can no longer be undone.", 10000);
+        }
+        // the layers together are held to 1.5 GB: the oldest go first, and what they held is past Undo and Reset
+        size_t total = 0;
+        for (const Layer& l : rt_.layers) total += l.bytes;
+        while (rt_.layers.size() > 1 && total > ((size_t)3 << 29)) { total -= rt_.layers.front().bytes; rt_.layers.erase(rt_.layers.begin()); rt_.baked = true; }
+    }
+    rt_.undo.clear();
+    rt_.dropped = false;
     rt_.tgt16 = rt_.res16;
     rt_.tgtDisp = rt_.resDisp.copy();
     // the regions in the result are part of the target from here on, as the strokes are: they leave the list (one
@@ -1590,9 +1814,43 @@ void CompareWindow::retouchBake() {
     }
     std::fill(rt_.mask.begin(), rt_.mask.end(), 0);
     std::fill(rt_.ca.begin(), rt_.ca.end(), 0);   // (the copies are in the result, which is the target now)
-    rt_.undo.clear();
-    undoAct_->setEnabled(false);
+    rt_.countStale = true;
+    undoAct_->setEnabled(!rt_.layers.empty());
     view_[0]->patch(QRect(0, 0, rt_.w, rt_.h));
+}
+
+// The last layer taken back: the target, the mask and the clone layer's share as they were before the commit, where a
+// stroke had touched them; the layer's image is the source again (src: its pixels, in the result's colour space) and
+// its strokes are Undo's. The source in use must have no strokes of its own (the caller sees to that).
+void CompareWindow::retouchUnbake(std::vector<uint16_t>&& src) {
+    if (rt_.layers.empty()) return;
+    Layer L = std::move(rt_.layers.back());
+    rt_.layers.pop_back();
+    // regions laid in since the commit sit on a copy of the target made after it (base16): the old target goes
+    // there, and the target is made again from it and those regions
+    const bool viaBase = !rt_.base16.empty();
+    std::vector<uint16_t>& t16 = viaBase ? rt_.base16 : rt_.tgt16;
+    QImage& tDisp = viaBase ? rt_.baseDisp : rt_.tgtDisp;
+    for (const Tile& t : L.tiles)
+        for (int y = 0; y < t.r.height(); ++y) {
+            const size_t at = (size_t)(t.r.y() + y) * rt_.w + t.r.x(), row = (size_t)y * t.r.width();
+            memcpy(t16.data() + at * 3, t.tgt.data() + row * 3, (size_t)t.r.width() * 6);
+            memcpy(reinterpret_cast<QRgb*>(tDisp.scanLine(t.r.y() + y)) + t.r.x(), t.disp.data() + row, (size_t)t.r.width() * sizeof(QRgb));
+            memcpy(rt_.mask.data() + at, t.mask.data() + row, t.r.width());
+            if (!t.ca.empty() && rt_.hasClone()) memcpy(rt_.ca.data() + at, t.ca.data() + row, t.r.width());
+        }
+    rt_.source = L.source;
+    rt_.src16 = std::move(src);
+    rt_.srcDisp = entries_[L.source].image;
+    rt_.undo = std::move(L.undo);
+    rt_.dropped = L.dropped;
+    for (const Tile& t : L.tiles) {
+        if (viaBase) rebuildTarget(t.r);   // (composes and repaints)
+        else { composite(t.r); view_[0]->patch(t.r); }
+    }
+    rt_.dirty = true;
+    rt_.countStale = true;
+    undoAct_->setEnabled(!rt_.undo.empty() || !rt_.layers.empty());
 }
 
 // the mask before the stroke touches r: extend the stroke's snapshot to cover r
@@ -1695,7 +1953,31 @@ QRgb CompareWindow::dispAt(int x, int y) const {
 }
 
 void CompareWindow::retouchUndo() {
-    if (!rt_.on || rt_.undo.empty()) return;
+    if (!rt_.on) return;
+    endStroke();
+    if (rt_.undo.empty()) {
+        if (rt_.dropped) { refuse(QString("Undo reaches %1 strokes back; the ones before are part of the image now. Reset takes every stroke away.").arg(kUndoDepth), 8000); return; }
+        if (rt_.layers.empty()) return;
+        // the strokes before these were painted from another image: that one becomes the source again, in its pane
+        const int s = rt_.layers.back().source;
+        if (s < 0 || s >= entries_.size()) return;
+        if (entries_[s].owner && entries_[s].image.isNull() && !loadFrame(s)) return;   // (it said why)
+        std::vector<uint16_t> src;
+        int w = 0, h = 0;
+        QColorSpace space;
+        if (entries_[s].image.isNull() || !load16(entries_[s], src, w, h, nullptr, &space) || w != rt_.w || h != rt_.h || (space.isValid() && rt_.space.isValid() && space != rt_.space)) {
+            // not in memory, or in another colour space: shown in the pane, it is read (and converted) as any source is
+            refuse(QString("The strokes before these were painted from %1. Click it in the list so that it is the image painted from, then press Undo again.").arg(entries_[s].name), 12000);
+            return;
+        }
+        const int n = (int)rt_.layers.back().undo.size();
+        retouchUnbake(std::move(src));
+        if (sel_[active_] != s) showIn(active_, s);
+        markActive();
+        retouchStatus();
+        statusBar()->showMessage(QString("Undo: painting from %1 again, with its %2 stroke%3. Undo once more takes the last of them away.").arg(entries_[s].name).arg(n).arg(n == 1 ? "" : "s"), 10000);
+        return;
+    }
     Stroke s = std::move(rt_.undo.back());
     rt_.undo.pop_back();
     for (int y = 0; y < s.r.height(); ++y) memcpy(rt_.mask.data() + (size_t)(s.r.y() + y) * rt_.w + s.r.x(), s.mask.data() + (size_t)y * s.r.width(), s.r.width());
@@ -1708,22 +1990,65 @@ void CompareWindow::retouchUndo() {
     }
     composite(s.r);
     view_[0]->patch(s.r);
-    undoAct_->setEnabled(!rt_.undo.empty());
-    rt_.dirty = !rt_.undo.empty() || rt_.baked || rt_.dropped;   // strokes that can no longer be undone are still unsaved work
+    undoAct_->setEnabled(!rt_.undo.empty() || !rt_.layers.empty());
+    rt_.dirty = true;   // (changed since the last save; retouchUnsaved knows when nothing is left to lose)
+    rt_.countStale = true;
     retouchStatus();
 }
 
+// Every stroke taken away, whichever image it was painted from: back through the layers to the target as it was when
+// Retouch was switched on, with the regions that are laid in. Asked first: there is no way back from it.
 void CompareWindow::retouchReset() {
     if (!rt_.on) return;
+    endStroke();
+    const int n = strokeCount();
+    if (n == 0 && !rt_.dropped) {
+        statusBar()->showMessage(rt_.baked ? "Reset: the strokes left are part of the image and cannot be taken away. Leave Retouch to start again from the original."
+                                           : "Reset: there is no stroke to take away.", 8000);
+        return;
+    }
+    {
+        QSet<int> from;
+        for (const Layer& l : rt_.layers) from.insert(l.source);
+        if (!rt_.undo.empty() || rt_.dropped) from.insert(rt_.source);
+        int laid = 0;
+        for (const Region& g : regions_) laid += g.hasPatch() && g.on;
+        QMessageBox box(QMessageBox::Question, "xLamina",
+                        QString("Take away every brush stroke (%1%2)?\n\nUndo cannot bring them back.%3")
+                            .arg(rt_.dropped ? QString("more than %1").arg(n) : QString::number(n))
+                            .arg(from.size() > 1 ? QString(", painted from %1 images").arg(from.size()) : QString())
+                            .arg(laid ? QString("\n\nThe %1 region%2 rendered again stay%3 in the image.").arg(laid).arg(laid == 1 ? "" : "s", laid == 1 ? "s" : "") : QString()),
+                        QMessageBox::Cancel, this);
+        QPushButton* go = box.addButton("Take them away", QMessageBox::DestructiveRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() != go) return;
+    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool viaBase = !rt_.base16.empty();   // (see retouchUnbake)
+    std::vector<uint16_t>& t16 = viaBase ? rt_.base16 : rt_.tgt16;
+    QImage& tDisp = viaBase ? rt_.baseDisp : rt_.tgtDisp;
+    for (auto l = rt_.layers.rbegin(); l != rt_.layers.rend(); ++l)   // the newest first: the oldest's tiles are the original
+        for (const Tile& t : l->tiles)
+            for (int y = 0; y < t.r.height(); ++y) {
+                const size_t at = (size_t)(t.r.y() + y) * rt_.w + t.r.x(), row = (size_t)y * t.r.width();
+                memcpy(t16.data() + at * 3, t.tgt.data() + row * 3, (size_t)t.r.width() * 6);
+                memcpy(reinterpret_cast<QRgb*>(tDisp.scanLine(t.r.y() + y)) + t.r.x(), t.disp.data() + row, (size_t)t.r.width() * sizeof(QRgb));
+            }
+    rt_.layers.clear();
     std::fill(rt_.mask.begin(), rt_.mask.end(), 0);
     std::fill(rt_.ca.begin(), rt_.ca.end(), 0);
     rt_.undo.clear();
     rt_.dropped = false;   // (no stroke is left that Undo could not take back)
-    composite(QRect(0, 0, rt_.w, rt_.h));
-    view_[0]->patch(QRect(0, 0, rt_.w, rt_.h));
+    const QRect all(0, 0, rt_.w, rt_.h);
+    if (viaBase) rebuildTarget(all);
+    else { composite(all); view_[0]->patch(all); }
+    QApplication::restoreOverrideCursor();
     undoAct_->setEnabled(false);
-    rt_.dirty = rt_.baked;   // strokes painted from an earlier source are part of the target now and stay
+    rt_.dirty = true;
+    rt_.countStale = true;
     retouchStatus();
+    statusBar()->showMessage("Reset: every stroke is taken away.", 6000);
 }
 
 // the field of view written into a file name, as the main window's Save as does: "_1.46mm" before the end
@@ -1746,7 +2071,7 @@ double CompareWindow::fovOf(const Entry& e) const {
 QString CompareWindow::retouchedName() const {
     if (!rt_.on) return {};
     const Entry& t = entries_[rt_.target];
-    QString base = (!t.path.isEmpty() ? QFileInfo(t.path).completeBaseName() : t.name) + "_retouched";
+    QString base = (!t.path.isEmpty() ? QFileInfo(t.path).completeBaseName() : QString(t.name).replace(':', '-').remove('(').remove(')')) + "_retouched";
     if (const double fov = fovOf(t); fov > 0 && fovInName(base) <= 0) base += QString("_%1mm").arg(fov, 0, 'f', 2);
     return base + ".tif";
 }
@@ -1763,14 +2088,26 @@ void CompareWindow::retouchSave() {
 
 bool CompareWindow::saveResultTo(const QString& fn) {
     if (!rt_.on) return false;
+    endStroke();
+    // not over the file being retouched or painted from: its row would go on showing the image it held, with other
+    // pixels behind it
+    for (int i : {rt_.target, rt_.source})
+        if (i >= 0 && i < entries_.size() && !entries_[i].path.isEmpty() && QFileInfo(entries_[i].path).absoluteFilePath().compare(QFileInfo(fn).absoluteFilePath(), Qt::CaseInsensitive) == 0) {
+            QMessageBox::information(this, "xLamina", QString("%1 is the file of the image being %2.\n\nSave the result under another name.")
+                                                          .arg(QDir::toNativeSeparators(fn), i == rt_.target ? "retouched" : "painted from"));
+            return false;
+        }
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    std::vector<float> rgb(rt_.res16.size());
-    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = rt_.res16[i] / 65535.0f;
     std::string why;
-    bool ok = stackcore::write_tiff_rgb16(fn.toStdString(), rgb, rt_.w, rt_.h, rt_.icc, &why);
+    bool ok = false;
+    try {
+        std::vector<float> rgb(rt_.res16.size());
+        for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = rt_.res16[i] / 65535.0f;
+        ok = stackcore::write_tiff_rgb16(fn.toStdString(), rgb, rt_.w, rt_.h, rt_.icc, &why);
+    } catch (const std::bad_alloc&) { why = "this PC ran out of memory (RAM). Close other programs, or the frames in the main window, and save again."; }
     QApplication::restoreOverrideCursor();
-    if (!ok) { QMessageBox::warning(this, "xLamina", QString("Could not write %1:\n%2").arg(QDir::toNativeSeparators(fn), QString::fromStdString(why))); return false; }
-    rt_.dirty = rt_.baked = rt_.dropped = false;
+    if (!ok) { QMessageBox::warning(this, "xLamina", QString("The retouched image was NOT saved:\n%1\n\n%2").arg(QDir::toNativeSeparators(fn), QString::fromStdString(why))); return false; }
+    rt_.dirty = false;   // (the strokes stay Undo's; what is saved is the result as it is now)
     statusBar()->showMessage(QString("Saved %1").arg(QDir::toNativeSeparators(fn)), 6000);
     QString name = QFileInfo(fn).fileName();
     Entry e;
@@ -1911,7 +2248,7 @@ int CompareWindow::adoptFrame(int i) {
     const auto& R = render_->result;
     const auto& paths = render_->stack->po.paths;
     int k = -1;
-    if (e.fileBacked && !e.path.isEmpty()) {   // a file opened here
+    if (!e.path.isEmpty() && !e.render) {   // a file opened here, or a comparison image that came with its file
         const QString want = QFileInfo(e.path).absoluteFilePath();
         for (size_t q = 0; q < paths.size() && k < 0; ++q)
             if (QFileInfo(QString::fromStdWString(paths[q].wstring())).absoluteFilePath().compare(want, Qt::CaseInsensitive) == 0) k = (int)q;
@@ -2106,6 +2443,19 @@ bool CompareWindow::eventFilter(QObject* o, QEvent* e) {
     if (e->type() == QEvent::MouseButtonPress)
         for (int p = 1; p < nPanes_; ++p)
             if (o == pick_[p] && p != active_) setActive(p);
+    // While retouching, Space (the look at the source) and [ ] (the brush's size) work wherever the keyboard is: after
+    // a click in the list they went to the list, which ticked a row or did nothing.
+    if (rt_.on && (o == list_ || o == regionList_) && (e->type() == QEvent::KeyPress || e->type() == QEvent::KeyRelease)) {
+        auto* ke = static_cast<QKeyEvent*>(e);
+        if (ke->key() == Qt::Key_Space) {
+            if (e->type() == QEvent::KeyPress) keyPressEvent(ke); else keyReleaseEvent(ke);
+            return true;
+        }
+        if (ke->key() == Qt::Key_BracketLeft || ke->key() == Qt::Key_BracketRight) {
+            QCoreApplication::sendEvent(view_[0], e);
+            return true;
+        }
+    }
     return QMainWindow::eventFilter(o, e);
 }
 
@@ -2147,13 +2497,48 @@ void CompareWindow::setPaneCount(int n) {
 }
 
 void CompareWindow::setRender(std::shared_ptr<JobResultData> render, const QColorSpace& space) {
-    // while a result is being retouched its regions belong to the render it came from: that one stays (the list's B
-    // is not replaced under a retouch either); the main window says so when Refine is pressed after another render
-    if (rt_.on && render_ && !regions_.empty()) return;
     const void* was = render_.get();
+    // the finish time of the render that is leaving, for its outputs' names ("B (14:15:27)")
+    const QString wasTime = render_ ? render_->settingsTag.section('_', 1, 1).replace('-', ':') : QString();
     render_ = render && render->rc == 0 && render->stack ? render : nullptr;
     space_ = space;
     if (render_.get() != was) {
+        const quint64 wasId = renderId_;
+        renderId_ = render_ ? nextRenderId_++ : 0;
+        // The outputs of the render before stay in the list, under their name with that render's time: the new
+        // render's B and C come in beside them, and an image that is being retouched goes on as it is. (They were
+        // replaced under their names, except the one being retouched, which then had the new render's name and the
+        // old render's pixels.) Their regions can still be switched on and off, but not rendered again: the frames
+        // and the alignment they came from are the new render's now.
+        bool renamed = false;
+        for (int i = 0; i < entries_.size() && wasId; ++i) {
+            Entry& e = entries_[i];
+            if (e.render != wasId) continue;
+            QString name = wasTime.isEmpty() ? e.name + " (earlier)" : QString("%1 (%2)").arg(e.name, wasTime);
+            for (int n = 2; indexOf(name) >= 0; ++n) name = QString("%1 (%2, %3)").arg(e.name, wasTime.isEmpty() ? QString("earlier") : wasTime).arg(n);
+            e.name = name;
+            e.note = "an earlier render";
+            renamed = true;
+        }
+        if (renamed) {
+            rebuildList();
+            for (int p = 0; p < nPanes_; ++p) {
+                if (sel_[p] < 0 || sel_[p] >= entries_.size() || entries_[sel_[p]].render != wasId) continue;
+                view_[p]->setLabel(rt_.on && p == 0 ? entries_[sel_[p]].name + "  (retouch)" : rt_.on && p == active_ ? entries_[sel_[p]].name + "  (source)" : entries_[sel_[p]].name);
+            }
+            showNames();
+            retouchStatus();
+        }
+        // the outputs of the two renders before this one are kept (each holds its picture, 4 bytes a pixel); older
+        // ones go, unless a pane shows them
+        if (!rt_.on) {
+            QList<quint64> olds;   // oldest first
+            for (const Entry& e : entries_) if (e.render && e.render != renderId_ && !olds.contains(e.render)) olds << e.render;
+            if (olds.size() > 2) {
+                const QList<quint64> drop = olds.mid(0, olds.size() - 2);
+                removeEntries([&](const Entry& e, int i) { return e.render && drop.contains(e.render) && !onShow(i); });
+            }
+        }
         // the frames' rows go over to the new render: another alignment, so their pixels are made again when shown
         bool any = false;
         for (int i = 0; i < entries_.size(); ++i) {
@@ -2187,8 +2572,79 @@ bool CompareWindow::refinable(int i) const {
     if (!render_ || i < 0 || i >= entries_.size()) return false;
     const Entry& e = entries_[i];
     const auto& R = render_->result;
-    if (e.fileBacked || e.owner || e.name == "A" || e.image.size() != QSize(R.w, R.h)) return false;
+    if (e.fileBacked || e.owner || !renderId_ || e.render != renderId_ || e.name == "A" || e.image.size() != QSize(R.w, R.h)) return false;
     return std::find(R.names.begin(), R.names.end(), e.name.toStdString()) != R.names.end();
+}
+
+void CompareWindow::addOutput(const QString& name, const QImage& img, const QString& path) {
+    if (img.isNull() || !render_) { addImage(name, img, "this render", path); return; }
+    Entry e;
+    e.name = name; e.note = "this render"; e.image = img; e.fileBacked = false;
+    e.render = renderId_;
+    if (!path.isEmpty() && QFileInfo::exists(path)) { e.path = path; e.fileTime = QFileInfo(path).lastModified(); }
+    // this very output is in the list already (Compare pressed again): it stays as it is, with its tick and its strokes
+    if (const int i = indexOf(name); i >= 0 && entries_[i].render == renderId_) return;
+    addEntry(std::move(e));
+}
+
+void CompareWindow::releaseRender() {
+    if (rt_.on) return;   // (a retouch holds its images; its regions' render is checked when Refine is pressed)
+    setDepth(nullptr, depthStyle_);
+    setRender(nullptr, space_);
+}
+
+// The entries that belong to a render (its outputs, its frames, the depth map, composites made from them) leave the
+// list; files opened here and comparison images stay. For when the stack they came from is closed. Retouch is off.
+void CompareWindow::dropRenderEntries() {
+    removeEntries([](const Entry& e, int) { return e.render || e.owner || !e.fileBacked; });   // an output, a frame, or an image that came in memory
+}
+
+void CompareWindow::removeEntries(const std::function<bool(const Entry&, int)>& gone) {
+    if (rt_.on || refining_ || compositing_) return;
+    QList<int> to(entries_.size(), -1);
+    int keep = 0;
+    for (int i = 0; i < entries_.size(); ++i) if (!gone(entries_[i], i)) to[i] = keep++;
+    if (keep == entries_.size()) return;
+    loader_.stop();   // (a read under way is for a row by its number; the panes ask again below)
+    loading_ = -1;
+    loadQueue_.clear();
+    QList<Entry> kept;
+    for (int i = 0; i < entries_.size(); ++i) {
+        entries_[i].loading = false;
+        if (to[i] >= 0) kept.push_back(std::move(entries_[i]));
+    }
+    entries_ = std::move(kept);
+    for (int p = 0; p < kPanes; ++p) {
+        sel_[p] = sel_[p] >= 0 && sel_[p] < to.size() ? to[sel_[p]] : -1;
+        if (sel_[p] < 0) { view_[p]->setImage(QImage(), false); view_[p]->setLabel({}); view_[p]->setOverlay(QImage()); }
+    }
+    QList<int> recent, aligned;
+    for (int i : recent_) if (i >= 0 && i < to.size() && to[i] >= 0) recent << to[i];
+    for (int i : alignedRecent_) if (i >= 0 && i < to.size() && to[i] >= 0) aligned << to[i];
+    recent_ = recent;
+    alignedRecent_ = aligned;
+    overlayFor_[0] = overlayFor_[1] = -1;
+    align_ = {};
+    regions_.clear();
+    jobMap_.clear();
+    clickRow_ = clickPrev_ = -1;
+    rebuildList();
+    for (int p = 0; p < nPanes_; ++p) if (sel_[p] >= 0 && entries_[sel_[p]].image.isNull()) refresh(p);   // (its read was stopped above)
+    showRegions();
+    showNames();
+}
+
+void CompareWindow::closeForNewStack() {
+    if (rt_.on) {
+        leaveAsked_ = true;   // (the main window asked, naming the retouching among what is lost)
+        retouchAct_->setChecked(false);
+        leaveAsked_ = false;
+    }
+    if (heldFrame_ >= 0) holdLayer(-1);
+    setDepth(nullptr, depthStyle_);
+    setRender(nullptr, space_);
+    dropRenderEntries();
+    hide();
 }
 
 // the region row names the image its tools work on: the left pane's, when that is one Refine can render
@@ -2886,8 +3342,12 @@ void CompareWindow::compositeDone(std::shared_ptr<JobResultData> data) {
     updateCompositeButton();
     const auto job = data ? data->composite : nullptr;
     if (!job || data->rc != 0 || data->result.names.empty()) {
-        statusBar()->showMessage(data && data->rc == 3 ? QString("Composite cancelled.")
-                                 : QString("The composite could not be made%1").arg(data && !data->error.isEmpty() ? ": " + data->error : QString(".")), 15000);
+        const bool cancelled = data && data->rc == 3;
+        const QString said = cancelled ? QString("Composite cancelled.")
+                           : data && data->rc == 4 ? QString("The composite could not be made: the graphics card ran out of memory. Close other programs that use it, or tick fewer images.")
+                           : QString("The composite could not be made%1").arg(data && !data->error.isEmpty() ? ": " + data->error : QString("."));
+        statusBar()->showMessage(said, 15000);
+        if (!cancelled) QMessageBox::warning(this, "xLamina", said + "\n\nThe Log panel of the main window has the details.");   // (a line at the bottom of the window went unseen)
         emit compositeFinished(false);
         return;
     }
@@ -2972,8 +3432,12 @@ void CompareWindow::regionsDone(std::shared_ptr<JobResultData> data) {
     if (ok) rt_.dirty = true;
     showRegions();
     if (cancelled) statusBar()->showMessage("Refine cancelled.", 6000);
-    else if (bad) statusBar()->showMessage(QString("Refine: %1 region%2 rendered, %3 failed%4").arg(ok).arg(ok == 1 ? "" : "s").arg(bad)
-                                               .arg(data && data->rc == 4 ? ": not enough GPU memory for a region that large; mark a smaller one." : data ? ": " + data->error : QString()), 15000);
+    else if (bad) {
+        const QString said = QString("Refine: %1 region%2 rendered, %3 failed%4").arg(ok).arg(ok == 1 ? "" : "s").arg(bad)
+                                 .arg(data && data->rc == 4 ? ": not enough GPU memory for a region that large; mark a smaller one." : data ? ": " + data->error : QString());
+        statusBar()->showMessage(said, 15000);
+        QMessageBox::warning(this, "xLamina", said + "\n\nThe failed regions stay marked (\"failed\" in the list): press Refine to try them again, or remove them.");
+    }
     else statusBar()->showMessage(QString("Refine: %1 region%2 rendered in %3 s. Hold Space to see the image as it was; untick a region to take it out.")
                                       .arg(ok).arg(ok == 1 ? "" : "s").arg(data ? data->seconds : 0.0, 0, 'f', 1), 15000);
     retouchStatus();
@@ -3058,11 +3522,19 @@ void CompareWindow::rebuildTarget(const QRect& rect) {
 
 void CompareWindow::retouchStatus() {
     if (!rt_.on) return;
-    size_t painted = 0;
-    for (size_t i = 0; i < rt_.mask.size(); ++i) if (rt_.mask[i] || (rt_.hasClone() && rt_.ca[i])) ++painted;   // painted or copied
-    status_->setText(QString("Retouch: %1  <-  %2   |   brush %3 px, hardness %4   |   %5 % painted, %6 stroke%7")
+    if (rt_.countStale) {   // counted when the strokes change (it ran over the whole mask at every step of the brush's size)
+        const bool lay = rt_.hasClone();
+        size_t painted = 0;
+        for (size_t i = 0; i < rt_.mask.size(); ++i) if (rt_.mask[i] || (lay && rt_.ca[i])) ++painted;   // painted or copied
+        rt_.painted = painted;
+        rt_.countStale = false;
+    }
+    // the strokes of the source in use, and those of the sources before it that Undo and Reset still reach
+    const int here = (int)rt_.undo.size(), all = strokeCount();
+    status_->setText(QString("Retouch: %1  <-  %2   |   brush %3 px, hardness %4   |   %5 % painted from this image, %6 stroke%7%8%9")
                          .arg(entries_[rt_.target].name, entries_[rt_.source].name).arg((int)view_[0]->brushRadius()).arg(brushHard_->value(), 0, 'f', 1)
-                         .arg(100.0 * painted / std::max<size_t>(1, rt_.mask.size()), 0, 'f', 2).arg(rt_.undo.size()).arg(rt_.undo.size() == 1 ? "" : "s"));
+                         .arg(100.0 * rt_.painted / std::max<size_t>(1, rt_.mask.size()), 0, 'f', 2).arg(here).arg(here == 1 ? "" : "s")
+                         .arg(all > here ? QString(" (%1 in all)").arg(all) : QString(), rt_.eight ? "   |   8-bit data" : ""));
 }
 
 // ----------------------------------------------------------------------------- rows

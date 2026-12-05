@@ -24,7 +24,13 @@ Worker::Worker(QObject* parent) : QObject(parent) {
 Worker::~Worker() {
     cancel();
     thread_.quit();
-    thread_.wait();
+    // A job stops at its next look at the cancel flag, between frames or stages. One that does not come back (a GPU
+    // call that never returns) kept the closed program in the task list for ever: after a minute the process is
+    // ended. The settings are saved by then, and an output half-written is under its temporary name.
+    if (!thread_.wait(60000)) {
+        DiagLog::write("the running job did not stop within 60 s of closing: the process is ended");
+        std::_Exit(0);
+    }
     delete player_;
 }
 
@@ -212,6 +218,7 @@ void Worker::launch(std::shared_ptr<JobOptions> jo, std::shared_ptr<JobResultDat
         stackcore::take_fail();   // nothing left over from an earlier job
         Hooks hooks;
         hooks.cancel = &cancel_;
+        hooks.notice = [this](const std::string& what) { emit notice(QString::fromStdString(what)); };
         // the building maps go to the right pane, which never shows more than ~1/4 of the output: at Full (1) they were
         // 31 Mpx floats converted on the GUI thread several times a second, which made the view choppy (FINDINGS 47)
         hooks.preview_down = std::max(4, liveDown);
@@ -266,8 +273,13 @@ void Worker::launch(std::shared_ptr<JobOptions> jo, std::shared_ptr<JobResultDat
             say("failed: the PC's memory (RAM) ran out");
             data->rc = 1;
         } catch (const std::exception& e) {
-            say(QString("failed: %1").arg(e.what()));
+            // an error thrown outside the fusion's own attempts (the alignment, a kernel's check): said as what it is.
+            // A card out of memory is code 4, any other CUDA error is the driver's (the raw line was all the user got)
+            const QString what = QString::fromLocal8Bit(e.what());
+            say(QString("failed: %1").arg(what));
             data->rc = 1;
+            if (what.contains("out of memory") || what.contains("not enough GPU memory")) data->rc = 4;
+            else if (what.contains("CUDA error")) stackcore::note_fail(stackcore::Fail::GpuFault, what.section("CUDA error: ", 1).section(" (", 0, 0).toStdString());
         } catch (...) {
             say("failed: an unexpected error");
             data->rc = 1;
@@ -331,6 +343,7 @@ void ThumbLoader::start(const QStringList& files, int width, const QList<int>& i
                 int sw = 0, sh = 0;
                 if (!fast_thumbnail(path, info, width, small, sw, sh)) return false;
                 QImage img(sw, sh, QImage::Format_RGB32);
+                if (img.isNull()) return false;
                 for (int y = 0; y < sh; ++y) {
                     QRgb* out = reinterpret_cast<QRgb*>(img.scanLine(y));
                     const uint8_t* p = small.data() + (size_t)y * sw * 3;
@@ -342,6 +355,7 @@ void ThumbLoader::start(const QStringList& files, int width, const QList<int>& i
             int down = std::max(1, (int)info.width / width);
             int pw = info.width / down, ph = info.height / down;
             QImage img(pw, ph, QImage::Format_RGB32);
+            if (img.isNull()) return false;   // no memory for the picture (a frame at full size is 180 MB): no picture, not a crash
             size_t bpp = info.samples * (info.bits / 8);
             auto sample = [&](const uint8_t* px) {   // every down-th pixel of every down-th row, 8 bits per channel
                 for (int y = 0; y < ph; ++y) {

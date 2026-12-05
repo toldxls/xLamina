@@ -59,6 +59,8 @@ public:
     void testRegions(const QString& spec, const QString& dir);
     void testSweep(bool afterRender);   // developer aid (--sweep-test): a sweep of two variants without the dialog, then quit
     void testZoom(double z);            // developer aid (--zoom-test Z): the main view at zoom Z some seconds into a job
+    // developer aid (--quit-after): the stage line, the status bar, the frames ticked, the geometry report's first line
+    QString testStage() const;
     static QString changelogText();           // CHANGELOG.md as built in (Help > What's new); empty when it is missing
     static QDialog* whatsNewDialog(QWidget* parent);   // the window Help > What's new shows (the caller runs and deletes it)
 
@@ -189,6 +191,31 @@ private:
     // rows carry the frame index (into frames_) in Qt::UserRole, -1 for files left out; the list order is
     // the stack order and a frame may be listed more than once, so jobs refer to rows, not frames
     QList<QListWidgetItem*> jobItems_;     // the rows of the current / last render, in stack order
+    // what buildJob made of the list and the panel: the rows and the file tag become the job's (jobItems_, jobTag_)
+    // only when a render or a sweep starts. A job that was built and not run (the sweep dialog cancelled, the
+    // benchmark, a composite) left the last render's flags and labels pointing at other rows
+    QList<QListWidgetItem*> builtItems_;
+    QString builtTag_;
+    // the output folder already holds B.tif, C.tif ... of an earlier render: "ask" before a render replaces them,
+    // "replace", or "keep" (the engine renames them with their own time). False = the render is not to start
+    bool confirmExisting(stackcore::JobOptions& jo);
+    QString existingMode_ = "ask";
+    QPointer<QComboBox> existingBox_;      // its row in Preferences > General
+    void syncDustRow();                    // the dust map's own row in the list, when it is a file of the open folder: grey, never stacked
+    // the field of view belongs to a folder (its objective and camera): kept per folder, "unknown" for a folder
+    // seen for the first time, with the value last used one click away
+    void loadFolderFov();
+    void updateFovLast();
+    static QString fovKey(const QString& folder);
+    QToolButton* fovLast_ = nullptr;
+    double lastFov_ = 0;
+    // which part of a frame the main view's image is, as fractions of the frame (a frame: all of it; an output: its
+    // crop): the measured lines move with it
+    void setMeasureSpace(const QRectF& s);
+    QRectF measureSpace_;
+    // opening another stack drops the render and the list as they are: true when nothing is lost by that, or the
+    // user said to go on
+    bool confirmLeaveStack();
     QList<QListWidgetItem*> shifted_;      // rows whose wobble (shift from the previous frame) is an outlier
     QList<QListWidgetItem*> soft_;         // rows whose focus energy fell under their neighbours' (blurred frames)
     QList<QListWidgetItem*> warped_;       // rows whose band-to-band displacement is an outlier (shaken during the readout)
@@ -232,11 +259,28 @@ private:
     QString jobTag_;                   // the running render's settings for file names (interpolation, smoothing, radii)
     QMap<QString, QImage> cache_;          // 8-bit versions of outputs and previews
     QMap<QString, QImage> compare_;        // comparison images by tab name; they survive renders
+    QMap<QString, QString> comparePaths_;  // ... and the file each came from
+    void feedCompare();                    // the render and the comparison images into the compare window
     QString current_;                      // name of the image on screen
     QElapsedTimer elapsed_;
     QTimer tick_;
     QString stageText_;
     QString progressStatus_;               // status-bar count for the per-frame stages ("Read 194 of 200 frames"), from the progress signal
+    // the stage line of a running job: its stage and time, "Cancelling" in front once Cancel was pressed (the next
+    // stage's name took the word's place), and what the job gave up to fit the memory behind it (Worker::notice)
+    QString stageLine() const;
+    QString jobNotice_;
+    bool cancelling_ = false;
+    // a status-bar message that a running job's progress lines leave alone for its time ("A render is running; ..."
+    // was gone within a quarter of a second)
+    void note(const QString& text, int ms = 6000);
+    bool noteHeld() const { return noteClock_.isValid() && noteClock_.elapsed() < noteMs_; }
+    QElapsedTimer noteClock_;
+    int noteMs_ = 0;
+    // what a finished render gave up to fit the memory, in words ("in 3 strips, at depth resolution 1/4") and as a
+    // part of a file name ("_3strips_depth4"); both empty when it gave up nothing
+    static QString fallbackWords(const stackcore::StackOptions::Result& R);
+    static QString fallbackTag(const stackcore::StackOptions::Result& R);
     // the live view: the frame being processed is marked in the list (a tint, moved 4 times a second, never
     // the selection, which jumped about and ended on a random frame) and shown at most ~30 times a second
     QListWidgetItem* liveItem_ = nullptr;
@@ -291,7 +335,7 @@ private:
     QLabel* geometry_ = nullptr;
     QPushButton* renderBtn_ = nullptr;
     QPushButton* cancelBtn_ = nullptr;
-    QPushButton* saveBtn_ = nullptr;
+    QToolButton* saveBtn_ = nullptr;           // in the row above the view, beside Compare and Retouch
     QComboBox* scale_ = nullptr;
     QComboBox* ref_ = nullptr;
     QCheckBox* lockScale_ = nullptr;

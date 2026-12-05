@@ -247,7 +247,7 @@ BenchmarkDialog::BenchmarkDialog(Worker& worker, const JobOptions& base, const Q
     startBtn_->setDefault(true);
     applyBtn_ = new QPushButton("Apply fastest settings");
     applyBtn_->setEnabled(false);
-    applyBtn_->setToolTip("Puts the fastest warm run's GPU, stream, reader, pair and cache settings into the Render panel.");
+    applyBtn_->setToolTip("Puts the fastest warm run's GPU, stream, reader, pair and cache settings into File > Preferences > Performance.");
     saveBtn_ = new QPushButton("Save report…");
     saveBtn_->setEnabled(false);
     copyBtn_ = new QPushButton("Copy");

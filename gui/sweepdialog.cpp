@@ -27,7 +27,7 @@ QString depthWords(double f) { return f >= 0.99 ? "Full" : f >= 0.49 ? "1/2" : "
 // the fine focus's range and window (blobs around specks on bright faces, soft depth edges), Radius (C), which also
 // guides B, and Radius (B) (outlines and bands beside strong edges). The earlier sets (soft labels, the background's
 // blur, blend and end) changed little that a user could act on.
-SweepDialog::SweepDialog(const StackOptions& base, const QString& defaultOut, QWidget* parent) : QDialog(parent) {
+SweepDialog::SweepDialog(const StackOptions& base, const QString& defaultOut, const Timing& timing, QWidget* parent) : QDialog(parent), timing_(timing) {
     setWindowTitle("Run sweep");
     resize(600, 380);
     QStringList quickWords, extraWords;
@@ -45,13 +45,15 @@ SweepDialog::SweepDialog(const StackOptions& base, const QString& defaultOut, QW
     else { add(extraSet_, extraWords, "depth-quarter", "depth resolution 1/4", {{"--depth-fraction", "0.25"}}); ++extraGroups_; }
     // ---- the fine focus: half and double the range, double the window; off, three times and half the window as extras
     const int r = base.refine_r < 0 ? 40 : std::max(1, base.refine_r);   // (-1: from the stack, 12 to 60)
-    const int rHalf = std::max(2, r / 2), rDouble = r * 2;
+    // (from a range of 0 or 1 the half and the double were both 2: two variants of one name, in one folder)
+    const int rHalf = std::max(2, r / 2), rDouble = std::max(r * 2, rHalf * 2);
     add(quickSet_, quickWords, QString("fine-range-%1").arg(rHalf), QString("fine focus range %1").arg(rHalf), {{"--refine-r", num(rHalf)}});
     add(quickSet_, quickWords, QString("fine-range-%1").arg(rDouble), QString("%1").arg(rDouble), {{"--refine-r", num(rDouble)}});
     const double w = base.refine_fm_px > 0 ? base.refine_fm_px : 9.0;
     add(quickSet_, quickWords, QString("fine-window-%1").arg(w * 2, 0, 'g', 3), QString("fine focus window %1 px").arg(w * 2, 0, 'g', 3), {{"--refine-fm-px", num(w * 2)}});
     add(extraSet_, extraWords, "fine-focus-off", "fine focus off", {{"--refine-r", "0"}});
-    add(extraSet_, extraWords, QString("fine-range-%1").arg(r * 3), QString("range %1").arg(r * 3), {{"--refine-r", num(r * 3)}});
+    const int rTriple = std::max(r * 3, rDouble + rHalf);
+    add(extraSet_, extraWords, QString("fine-range-%1").arg(rTriple), QString("range %1").arg(rTriple), {{"--refine-r", num(rTriple)}});
     add(extraSet_, extraWords, QString("fine-window-%1").arg(w / 2, 0, 'g', 3), QString("window %1 px").arg(w / 2, 0, 'g', 3), {{"--refine-fm-px", num(w / 2)}});
     // ---- Radius (C): half and double (16 and 32 from 0); off as an extra. Each is a pass 1 of its own
     const double c = base.po.c_radius_px;
@@ -126,6 +128,11 @@ void SweepDialog::updateSummary() {
     const bool th = thorough_->isChecked();
     const size_t n = 1 + quickSet_.size() + (th ? extraSet_.size() : 0);
     const int groups = quickGroups_ + (th ? extraGroups_ : 0);
-    const double secs = 7.0 + 5.0 * groups + 7.0 * n;   // alignment, a pass 1 + volume per group, a B per variant (this machine)
-    summary_->setText(QString("%1 variants in %2 pass-1 groups, about %3 min on this machine.").arg(n).arg(groups).arg(secs / 60.0, 0, 'f', 1));
+    // alignment, a pass 1 + volume per group, a B per variant: from the last render's own times when there is one
+    // (the numbers of one PC and one stack were given as an estimate for every stack on every PC)
+    const bool known = timing_.pass1 > 0 && timing_.rest > 0;
+    const double secs = known ? timing_.align + timing_.pass1 * groups + timing_.rest * n : 7.0 + 5.0 * groups + 7.0 * n;
+    const QString took = secs < 90 ? QString("%1 s").arg(secs, 0, 'f', 0) : QString("%1 min").arg(secs / 60.0, 0, 'f', 1);
+    summary_->setText(known ? QString("%1 variants in %2 pass-1 groups: about %3, going by the last render of this stack. A variant at a finer depth resolution takes longer.").arg(n).arg(groups).arg(took)
+                            : QString("%1 variants in %2 pass-1 groups. How long that takes is not known yet (render the stack once for an estimate); a rough guess is %3 for 200 frames.").arg(n).arg(groups).arg(took));
 }

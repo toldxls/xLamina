@@ -47,6 +47,7 @@ enum class Fail {
     FileWrite,       // the output folder or a file in it could not be written; detail names it and says why
     Alignment,       // a frame has no usable pair; detail names it
     TooManyFrames,   // more frames than the depth stage takes
+    FramesUnusable,  // frames of a given list cannot be opened or are another size; AlignOut::rejected names them
     Other,
 };
 struct FailInfo { Fail kind = Fail::None; std::string detail; };
@@ -78,6 +79,10 @@ struct Hooks {
     // about 2 Mpx whatever the zoom, instead of the whole frame at frame_down (a Full frame is 31 Mpx, 388 MB)
     std::function<ViewWindow(int fullW, int fullH)> view_window;
     size_t view_max_px = 4000000;   // a frame view's buffer; a window asking for more is sampled coarser
+    // something the user should know while the job runs: the render goes on, but not as it was asked for (in strips,
+    // at a coarser depth resolution, without the fine focus's rim check). Each is also logged, and what the finished
+    // render gave up is in StackOptions::Result
+    std::function<void(const std::string& what)> notice;
     std::atomic<bool>* cancel = nullptr;
     int preview_down = 8;        // preview images are 1/preview_down of the output grid
     int preview_every = 8;       // frames between pass-1 previews
@@ -329,6 +334,9 @@ struct StackOptions {
     std::vector<std::string> outputs;  // which images to write / keep; empty = all
     bool cache_frames = true;          // keep the frames pinned in host memory between the passes (--cache 0: read every pass from disk)
     bool write_outputs = true;         // false: compute everything (and fill `result`) but write no TIFFs (the GUI's benchmark)
+    // an output file of an earlier render that is in the folder already (B.tif) is renamed with its own time
+    // (B_2026-11-28_09-45-12.tif) before the new one is written; false = it is replaced
+    bool keep_existing = false;
     bool diagnostics = true;           // the raw maps beside the TIFFs (depth.f32, depth_smooth.f32, conf.f32, flat.f32); the GUI turns them off
     Hooks hooks;
     // results, filled when `result` is set
@@ -349,6 +357,10 @@ struct StackOptions {
         // where the time went (s): pass 1 (stream + merge + volume), depth, refinement, composition, finalize, writing
         double pass1_seconds = 0, depth_seconds = 0, refine_seconds = 0, compose_seconds = 0, finalize_seconds = 0, write_seconds = 0;
         double frames_per_second = 0;             // pass 1's streaming rate
+        // what the render gave up to fit the memory (0 / false = nothing): the strips it was cut into, the depth
+        // resolution it fell back to, the fine focus without its rim check
+        int strips_used = 0;
+        bool depth_quarter = false, no_rim_check = false;
     };
     Result* result = nullptr;
     std::string note;                  // free text recorded in stack.txt as "options ...": the sweep's variant options
@@ -435,6 +447,10 @@ struct AlignOut {
     GlobalSolve G;
     double smin = 1, smax = 1, seconds = 0;
     std::vector<PairResult> pairs;    // only when pairs_sel was given
+    // frames of a given list (AlignOptions::paths) that cannot be stacked: `index` in that list and why (the file
+    // cannot be opened, or it is another size than the others). Any such frame ends the job before it starts
+    struct Rejected { int index = 0; std::string why; };
+    std::vector<Rejected> rejected;
     // rolling shutter (FINDINGS 51). Warping: rs_dx/rs_dy, N x rs_bands, each frame's extra displacement (full-res px) at
     // the centre of each row band, the stack's mean removed; rs_px per frame = the larger of the two peak-to-peak
     // spreads over the bands (0 = flat). Banding: the LED flicker in each frame's row-mean luma, as a share of the

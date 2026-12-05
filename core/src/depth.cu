@@ -684,7 +684,12 @@ DepthResult depth_from_volume(const float* d_V_in, const uint16_t* h_lum, const 
     const bool flat_fill = p.flat && p.flat_blur_px > 0;
     float* wc = flat_fill ? dmalloc(n) : nullptr;   // sharp detail, for the flat regions' band (after the SGM)
     float* cont = (flat_fill && p.flat_keep > 0.f) ? dmalloc(n) : nullptr;   // the raw contrast, for flat_keep
-    k_confidence<<<blocks1(n), 256, 0, s>>>(vmax, vmed, kmax, h, trend, n, K, p.c_lo, p.c_hi, p.end_guard, w, endm, wc, cont);
+    // The end guard takes the confidence from a pixel whose focus peaks within end_guard frames of either end (the
+    // subject may be sharpest beyond the stack there). With no more than twice that many frames every frame is within
+    // the guard, every pixel lost its confidence, and B came out as the first frame alone: a composite of two to six
+    // images (Make composite) was its first image. Such a stack has no guard; from seven frames on it is as before.
+    const int end_guard = K <= 2 * p.end_guard ? 0 : p.end_guard;
+    k_confidence<<<blocks1(n), 256, 0, s>>>(vmax, vmed, kmax, h, trend, n, K, p.c_lo, p.c_hi, end_guard, w, endm, wc, cont);
     if (trend) { CK(cudaStreamSynchronize(s)); cudaFree(trend); }
     // out-of-range pixels follow their neighbourhood's vote on which end they are beyond
     if (p.end_vote_px > 0 && p.end_prior > 0) {
