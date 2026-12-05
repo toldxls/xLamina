@@ -99,19 +99,6 @@ void guardWheel(QWidget* root) {
             w->installEventFilter(guard);
         }
 }
-
-// Field of view to four decimals, written without the zeros at the end: 1.49 mm, 1.4873 mm
-class FovSpin : public QDoubleSpinBox {
-public:
-    using QDoubleSpinBox::QDoubleSpinBox;
-    QString textFromValue(double v) const override {
-        QString s = locale().toString(v, 'f', 4);
-        const QString point = locale().decimalPoint();
-        const int dot = s.indexOf(point);
-        if (dot >= 0) while (s.size() > dot + 3 && s.endsWith('0')) s.chop(1);   // two decimals at least
-        return s;
-    }
-};
 }
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -759,9 +746,9 @@ void MainWindow::buildUi() {
                          "Larger: a strong edge takes more of what is beside it; small features near it lose their depth.\n"
                          "Smaller: the reverse. 0 = off (default).");
     fl->addRow("Radius (B)", bradius_);
-    fov_ = new FovSpin;
+    fov_ = new QDoubleSpinBox;
     fov_->setRange(0, 1000);
-    fov_->setDecimals(4);
+    fov_->setDecimals(2);
     fov_->setSingleStep(0.01);
     fov_->setSuffix(" mm");
     fov_->setSpecialValueText("unknown");

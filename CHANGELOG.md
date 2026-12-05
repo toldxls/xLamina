@@ -2,47 +2,23 @@
 
 The newest version first. In the program: Help > What's new.
 
+## 1.3.1 (5 December 2026)
+
+- **Field of view** is set to two decimals again.
+
 ## 1.3.0 (5 December 2026)
 
-**The window**
-
-- **Save as…** is above the picture, beside Compare and Retouch. **Open…** has an outline and is larger.
-- The mouse wheel changes a setting only after that setting was clicked. Over a list or a number it scrolled the panel and changed the setting on the way: Output could go to Half resolution unnoticed.
-- **Field of view** is kept for each folder, to four decimals. A folder opened for the first time starts at "unknown", with the value last used one click away.
-- The Advanced rows are called **Fine focus range** and **Fine focus window** (they were "Refine range" and "Refine window", like the compare window's Refine, which is another thing).
-- Open output folder is Ctrl+E; Show mask in the compare window is Shift+M. Each shared its key with another command, and such a key did neither.
-
-**Renders that went wrong without a word**
-
-- A ticked frame that cannot be opened (deleted, on a drive that is gone, exported again at another size) stops the render before it starts. The frames are named, unticked and shown grey. Before, the render went on without them.
-- When the graphics card's memory runs short and the render goes on in strips or at a coarser depth resolution, the progress line says so while it happens, and the Done line, the geometry report and the name Save as offers say so afterwards.
-- Before a render replaces B.tif or C.tif of an earlier render in the output folder, it asks: keep the earlier files (renamed with their time) or replace them. The answer can be made the rule (File > Preferences > General).
-- A render that is cancelled or fails writes nothing into the output folder: no report beside another render's images. Cancel during the last stage no longer writes the files.
-- A half-resolution render has `_half` in the name Save as offers, and the Done line says so.
-- The dust map, when it is a file of the open folder, is listed grey and is never stacked. It stayed a ticked frame until the folder was opened again.
-- Opening another stack asks first when work would be lost (a render that is in no file, unsaved retouching, a changed list), and looks at the new folder before it closes the open one.
-- Measured lines keep their places on the specimen when the picture goes from an output to a frame and back.
-- **Make composite** by method B of two to six images gave the first image. It now takes from each image.
-- A sweep that ended before its first variant opened the sweep made before it.
-
-**Retouch and the compare window**
-
-- **Undo** and **Reset** reach back through a change of the image painted from. Before, picking another image made the strokes so far final.
-- Reset asks first. Leaving Retouch, or closing the window, asks when something is not saved, and names it: strokes, regions rendered again, regions only marked.
-- Closing the window ends Retouch. It used to stay on, on its old image, whatever was rendered meanwhile.
-- A render that finishes while the window is open joins the list at once; the outputs of the render before stay under their name and time.
-- Retouching takes an output's 16-bit data from the render itself. It read the file of that name in the output folder, which could be another render's.
-- An image painted from that is in another colour space than the result is converted first. An image that is in memory at 8 bits only says so.
-- A double-click in the list no longer changes the right pane on its way to the left one.
-- Space (the look at the source) and [ ] (the brush's size) work after a click in the list too.
-
-**Messages**
-
-- "Cancelling" stays in the progress line until the render has stopped. Messages such as "A render is running" stay long enough to be read.
-- A failed Save as, a failed Refine and a failed composite say so in a box, with the reason.
-- An error of the graphics driver during the alignment is said as that; out of memory before the stacking begins gets advice that fits.
-- Esc in a running benchmark stops it as the close button does.
-- The scale bar in automatic units reads "1 mm", not "1.000 mm".
+- **Save as…** is above the picture, beside Compare and Retouch. **Open…** has an outline.
+- A ticked frame that cannot be opened stops the render and is named. Before, the render went on without it.
+- When the graphics card's memory runs short, the progress line and the Done line say how the render went on.
+- A render asks before it replaces B.tif or C.tif of an earlier render. A cancelled or failed render writes nothing.
+- The mouse wheel changes a setting only after a click on it.
+- **Field of view** is kept for each folder. A new folder starts at "unknown", with the last value one click away.
+- Opening another stack asks first when work would be lost.
+- **Retouch:** Undo and Reset reach back through a change of the image painted from. Leaving Retouch, or closing the window, asks when something is not saved.
+- **Compare window:** a new render joins the open window; the outputs before it stay under their name and time.
+- Advanced: "Refine range" and "Refine window" are now **Fine focus range** and **Fine focus window**. Open output folder is Ctrl+E; Show mask is Shift+M.
+- Fixed: Make composite by method B of two to six images gave the first image.
 
 ## 1.2.0 (15 November 2026)
 
