@@ -333,6 +333,10 @@ private:
     QLabel* stage_ = nullptr;
     QLabel* status_ = nullptr;
     QLabel* geometry_ = nullptr;
+    QToolButton* geoDetails_ = nullptr;   // the report with all its figures, or the short one
+    QString geoBrief_, geoFull_;
+    int geoShortHeight_ = 0;              // the panel's height before Details made it grow
+    void showGeometry();
     QPushButton* renderBtn_ = nullptr;
     QPushButton* cancelBtn_ = nullptr;
     QToolButton* saveBtn_ = nullptr;           // in the row above the view, beside Compare and Retouch

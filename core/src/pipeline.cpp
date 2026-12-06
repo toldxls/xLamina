@@ -71,9 +71,11 @@ namespace fs = std::filesystem;
 // Is an exception's text a memory shortfall (which the fusion answers with strips or a coarser volume)? The driver's
 // "out of memory", the depth stage's "not enough GPU memory", an allocator's "bad allocation". Not every text with
 // the word in it: "an illegal memory access was encountered" is a fault, and was answered with five more attempts.
+// "GPU memory ran out" is run_pass's own, for a card without room for one frame slot in a pass after the first: it
+// was not among these, so an 8 GB card with a 45 Mpx stack ended the job there instead of going on in strips.
 static bool is_oom(const char* what) {
     return what && (strstr(what, "out of memory") || strstr(what, "not enough GPU memory") || strstr(what, "bad allocation") || strstr(what, "bad_alloc") ||
-                    strstr(what, "out of host memory"));
+                    strstr(what, "out of host memory") || strstr(what, "GPU memory ran out"));
 }
 
 // the first cause of a job's failure (pipeline.h); a memory shortfall of the PC is kept over a later consequence of it
@@ -1324,14 +1326,24 @@ static StreamerStats run_pass(const std::vector<fs::path>& run_paths, const std:
     // Slots by the memory each card has free now, as pass 1 counts them (a frame as read, the warp's scratch and
     // the warped frame per slot): the fixed count ran a small card past its memory, where Windows pages GPU memory
     // to the host instead of refusing. A card without room for one slot ends the attempt as out of memory.
-    const size_t slot_bytes = npx_full * 12 + (g.scale != 1.0 ? (size_t)g.work_w() * g.work_h() * 12 : 0) + npx_out * 12 +
-                              (hooks.frame ? npx_out * 12 : 0);
+    // The live view's buffers are counted at their size, as pass 1 counts them (three views of at most view_max_px:
+    // 48 MB at the default). They were counted as a whole output frame of float RGB, 0.53 GB for a 45 Mpx stack, and
+    // an 8 GB card that had 1.74 GB free for a 1.08 GB slot was refused. A card that has room for a slot only without
+    // them runs the pass without frame views.
+    const size_t frame_bytes = npx_full * 12 + (g.scale != 1.0 ? (size_t)g.work_w() * g.work_h() * 12 : 0) + npx_out * 12;
+    const size_t view_bytes = hooks.frame ? ViewRing::view_bytes(hooks, g.out_w(), g.out_h()) : 0;
+    bool views = hooks.frame != nullptr;
     opt.streams_by_device.assign(devs.size(), streams);
     for (size_t i = 0; i < devs.size(); ++i) {
         size_t fr = 0, tot = 0;
         CK_THROW(cudaSetDevice(devs[i]));
         CK_THROW(cudaMemGetInfo(&fr, &tot));
         const size_t keep = (size_t)384 << 20;   // the kernels' own scratch and the previews
+        if (views && fr > keep && (fr - keep) / (frame_bytes + view_bytes) < 1 && (fr - keep) / frame_bytes >= 1) {
+            views = false;
+            logf("  %s: no live view of the frames, GPU %d has no room for it (%.2f GB free)", what, devs[i], fr / 1e9);
+        }
+        const size_t slot_bytes = frame_bytes + (views ? view_bytes : 0);
         const int fit = fr > keep ? (int)std::min<size_t>((size_t)streams, (fr - keep) / slot_bytes) : 0;
         if (fit < 1) {
             logf("GPU %d memory ran out (%s needs %.2f GB for one frame slot, %.2f GB free)", devs[i], what, slot_bytes / 1e9, fr / 1e9);
@@ -1357,7 +1369,7 @@ static StreamerStats run_pass(const std::vector<fs::path>& run_paths, const std:
             CK_THROW(cudaMalloc(&S.d_warp, npx_out * 3 * sizeof(float)));
             CK_THROW(cudaEventCreateWithFlags(&S.ready, cudaEventDisableTiming));
             CK_THROW(cudaEventCreateWithFlags(&S.done, cudaEventDisableTiming));
-            if (hooks.frame) S.fp.alloc_view(hooks, g.out_w(), g.out_h());
+            if (views) S.fp.alloc_view(hooks, g.out_w(), g.out_h());
         }
         if (hooks.preview && d == devs[0]) D.bp.alloc(g.out_w(), g.out_h(), hooks.preview_down);
     }
@@ -1366,7 +1378,7 @@ static StreamerStats run_pass(const std::vector<fs::path>& run_paths, const std:
         auto& S = D.slots[f.slot];
         const int k = ks[f.k];
         for (auto& o : D.slots) o.fp.tryFlush(hooks);
-        const bool view = view_due(hooks, S.fp, k);
+        const bool view = views && view_due(hooks, S.fp, k);
         if (S.used) cudaStreamWaitEvent(f.stream, S.done, 0);
         S.fp.guard(f.stream);
         convert_to_rgb_f32(f.d_pixels(), *f.info, S.d_rgb, nullptr, f.stream);

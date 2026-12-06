@@ -14,6 +14,7 @@
 #include <QList>
 #include <QMainWindow>
 #include <QPushButton>
+#include <QSet>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -110,6 +111,23 @@ public:
     void testReset() { retouchReset(); }
     QString testState() const;   // the retouch as it stands: a hash of the result's 16-bit data, the strokes, the layers, the source
     QString testList() const;    // the rows (name, whose output, with a picture or not) and what the panes show
+    // ... the list's own controls: rows selected by name, Remove, a Clear menu entry (0 all, 1 all but those on show,
+    // 2 the frames, 3 earlier renders' outputs), a click on a column's header (-1: the order they were added in),
+    // Show side by side, a row's tick, and the removed outputs asked for again
+    QString testSelectRows(const QStringList& names);
+    QString testRemoveSelected() { removeSelected(); return testList(); }
+    QString testClear(int what) { clearList(what); return testList(); }
+    QString testSort(int column, bool descending);
+    QString testSideBySide() { showSelected(); return testList(); }
+    QString testTick(const QString& name, bool on);
+    QString testBringBack() { bringBack(); return testList(); }
+    // ... rows dragged to before a row ("" = to the end), a row dropped onto a pane, an arrow key in the list (as Qt
+    // would deliver it), and the list's columns as they stand: headings on show, and each row's pane mark and size
+    QString testMoveRows(const QStringList& names, const QString& before);
+    QString testDragInList(const QStringList& names, const QString& over, bool lowerHalf);
+    QString testDropOnPane(const QString& name, int pane);
+    QString testArrow(int key);
+    QString testColumns() const;
     ImageView* testView(int pane) { return view_[std::clamp(pane, 0, kPanes - 1)]; }   // a pane's view (0 = the left one), for the manual's grabs
     QString testPickLeft(const QString& name);   // ... the image picked for the left pane, as a double-click in the list picks it
     QString testBrokenStroke();                  // ... a stroke cut short by a tool switched on during the drag
@@ -137,6 +155,7 @@ signals:
     void compositeRequested(std::shared_ptr<CompositeJobData> job);   // to the main window, which owns the worker
     void compositeFinished(bool ok);            // a composite ended (developer aids)
     void helpRequested(QString section);        // Help: the manual at that section
+    void feedRequested();                       // the render's outputs and the comparison images again (some were removed from the list here)
     void unitsChanged(int measure, int bar);    // chosen here (the Units box, a click on the scale bar)
     void depthStyleChanged(DepthStyle st);      // the Depth toolbar changed it
 
@@ -173,7 +192,52 @@ private:
         bool pick = false;    // ticked for Make composite
         double fovMm = 0;     // the width the image stands for, mm, when neither its name nor its size says it (a composite: its reference's)
         double change = -1;   // a sweep variant: % of B's pixels differing > 2 % from the base (sweep.json change_pct); -1 = unknown
+        quint64 seq = 0;      // its place in the order the images were added in, or dragged into (the list unsorted)
+        QSize size;           // its size in pixels while the picture is not in memory (a file's header, a frame's place on the render's grid)
+        bool fed = false;     // the main window gives it again at every Compare (a comparison image, the depth map; outputs are known by `render`)
     };
+    // ---- the list: several rows selected (Ctrl / Shift + click), removed, sorted by a column
+    void addMemoryImage(const QString& name, const QImage& img, const QString& note, const QString& path, bool fed);
+    QList<int> selectedRows() const;             // the selected rows on show, top to bottom
+    void selectRows(const QList<int>& rows);
+    // The rows in another order, or some of them gone: to[i] is where row i goes (-1 = out of the list). Everything
+    // that names a row by its number follows (the panes, the retouch, the queues). False = nothing changed
+    bool remapEntries(const QList<int>& to);
+    // rows taken out of the list by the user. Those a running retouch works with stay; images that are in no file
+    // are asked about first. what: for the status line ("3 images")
+    void removeRows(const QList<int>& rows);
+    void removeSelected();
+    void clearList(int what);                    // 0 all, 1 all but those on show, 2 the stack's frames, 3 earlier renders' outputs
+    bool comesBack(const Entry& e) const;        // removed from the list, it can be had again (a file, a frame, what the main window feeds)
+    void showSelected();                         // the two to four selected images side by side
+    void tickSelected(bool on);
+    void bringBack();                            // the removed outputs and comparison images asked for again
+    void listMenu(const QPoint& at);
+    void updateListButtons();
+    void sortEntries(int column, Qt::SortOrder order);   // column -1: the order they were added in
+    bool entryLess(int column, const Entry& a, const Entry& b) const;
+    void checkSortMark();                        // the header's arrow goes when the rows are no longer in that order
+    // the columns: 0 Image, 1 Change (a sweep's variants), 2 Options / From, 3 the composite's tick, 4 Pane, 5 Size
+    enum { kColName = 0, kColChange = 1, kColNote = 2, kColTick = 3, kColPane = 4, kColSize = 5, kColumns = 6 };
+    QSize sizeOf(const Entry& e) const;          // the picture's size, or the one known before it is read
+    QString sizeText(const Entry& e) const;
+    void markPanes();                            // each row's Pane cell: L, R, 3, 4 for the panes that show it
+    void showCurrentRow();                       // the row the arrow keys moved to, in the pane the list fills
+    QTimer* arrowTimer_ = nullptr;               // (a held arrow key shows the row it stops on, not every row on the way)
+    void moveRows(const QList<int>& rows, int before);   // dragged in the list: those rows to before that row (the row count = to the end)
+    // the files added here are kept between sessions (compare/files): written when the list changes, read once the
+    // window has been made and the main window has given it its outputs (so those stay on top)
+    void saveFiles();
+    void restoreFiles();
+    bool filesRestored_ = false;
+    int loadTicket_ = 0;                         // the read under way: what an earlier, stopped read delivers is not taken
+    QSet<QString> dismissed_;                    // names of fed images removed here: not taken again until asked for, or the next render
+    quint64 nextSeq_ = 1;
+    QPushButton* removeBtn_ = nullptr;
+    QPushButton* clearBtn_ = nullptr;
+    QAction* clearFramesAct_ = nullptr;
+    QAction* clearEarlierAct_ = nullptr;
+    bool sorting_ = false;
     int indexOf(const QString& name) const;
     // the width an image stands for, in mm; 0 = not known. From its file name ("..._1.46mm", as Save as writes it),
     // what it was made from (a composite), or its size being the render's outputs' (the Field of view of the main window)

@@ -330,17 +330,17 @@ li.aside { list-style:none; color:var(--dim); }
 <p><b>File &gt; Open output folder</b> (<kbd>Ctrl+E</kbd>) opens it in Explorer.</p>
 </section>
 
-<section id="compare" data-k="compare window two-up panes three four 3 4 side by side flip space difference highlight orange comparison image other stacker stack vertically align offset recenter centre center shifted crop scale line up another program">
+<section id="compare" data-k="compare window two-up panes three four 3 4 side by side flip space difference highlight orange comparison image other stacker stack vertically align offset recenter centre center shifted crop scale line up another program list select several multiple ctrl shift click remove delete clear empty sort order heading bring back add image">
 <h2>Compare: images side by side</h2>
 <p>Press <b>Compare</b> above the viewer (<kbd>Ctrl+2</kbd>) for the compare window. Its panes share one pan and zoom, so the same spot is always on show in all of them.</p>
-<figure class="shot" data-img="compare" data-cursor="Flip" data-marks="table@0.5,0.25;view;view 2;Flip;Difference;Add image;Open sweep;Stack vertically;Retouch;Help">
+<figure class="shot" data-img="compare" data-cursor="Flip" data-marks="table@0.5,0.25;view;view 2;Flip;Difference;Add image(s);Open sweep;Stack vertically;Retouch;Help">
   <ol class="legend">
-    <li><b>The list</b> of images: this render's outputs, comparison images, sweep variants. Click = show in the right pane, double-click = show in the left pane.</li>
+    <li><b>The list</b> of images: this render's outputs, comparison images, sweep variants. Click or the arrow keys = show in the right pane, double-click or <kbd>Enter</kbd> = show in the left pane. The <b>Pane</b> column says where each image is on show: L, R, 3, 4.</li>
     <li><b>Left pane</b>, with its own picker above it.</li>
     <li><b>Right pane</b>. <kbd>PgUp</kbd> / <kbd>PgDn</kbd> step it through the list.</li>
     <li><b>Flip</b> (<kbd>Space</kbd> or <kbd>F</kbd>): swap the panes, so the image changes under your eye. The cursor is on it.</li>
     <li><b>Difference</b> (<kbd>D</kbd>): see below.</li>
-    <li><b>Add image…</b>: any TIFF, JPEG or PNG, for example another stacker's output. Files can also be dropped onto the window.</li>
+    <li><b>Add image(s)…</b> (<kbd>Ctrl+O</kbd>): any TIFF, JPEG or PNG, for example another stacker's output. Several can be picked at once. Files can also be dropped onto the window.</li>
     <li><b>Open sweep…</b>: a folder written by a <a href="#sweep">sweep</a>.</li>
     <li><b>Stack vertically</b>: the panes go under each other, for wide crops.</li>
     <li><b>Retouch</b>: see <a href="#retouch">Retouch</a>.</li>
@@ -350,6 +350,26 @@ li.aside { list-style:none; color:var(--dim); }
 <p>The first column of the list holds the tick boxes for <a href="#composite">Make composite</a>. The second toolbar row is <a href="#retouch">Retouch</a>, the third <a href="#refine">Refine</a>.</p>
 <p>A render that finishes while the window is open joins the list at once. The outputs of the render before it stay, under their name with that render's time: <i>B (14:15:27)</i>. Those of the two renders before the current one are kept.</p>
 <p>Each row has its own colour: blue for comparing, purple for Retouch, green for Refine. A row is faint as a rule and strong while its mode is on: Retouch switched on, or a region tool in use. A button that is on is filled with the row's colour.</p>
+<h3 id="compare-list">The list: select, remove, sort</h3>
+<table>
+  <tr><th>To</th><th>Do this</th></tr>
+  <tr><td>Go through the images</td><td>Click in the list, then <kbd>↑</kbd> / <kbd>↓</kbd>: each row comes up in the right pane. <kbd>Home</kbd> / <kbd>End</kbd>: the first / last row. <kbd>Enter</kbd>: the row in the left pane.</td></tr>
+  <tr><td>Show an image in a certain pane</td><td>Drag its row onto the pane.</td></tr>
+  <tr><td>Put the rows in your own order</td><td>Drag a row, or several selected rows, up or down the list. A line shows where they will go.</td></tr>
+  <tr><td>Select several images</td><td><kbd>Ctrl</kbd> + click adds a row, <kbd>Shift</kbd> + click a run of rows, <kbd>Ctrl+A</kbd> all. The panes stay as they are.</td></tr>
+  <tr><td>Take images out of the list</td><td>Select them and press <b>Remove</b> above the list, or <kbd>Delete</kbd>. Files on disk are not touched.</td></tr>
+  <tr><td>Empty the list</td><td><b>Clear</b> above the list: all images, all but those on show, the stack's frames, or the outputs of earlier renders.</td></tr>
+  <tr><td>Sort the list</td><td>Click a column's heading: once upwards, again downwards, a third time back to the order the images were added in, or dragged into. Names sort as in Explorer: IMG_9 before IMG_10.</td></tr>
+  <tr><td>Show the selected images side by side</td><td>Select two to four, right-click, <b>Show these side by side</b>.</td></tr>
+  <tr><td>Tick several for a composite</td><td>Select them and tick one of their boxes.</td></tr>
+</table>
+<ul>
+  <li>An image that is in no file (an earlier render's output, say) is asked about before it is removed.</li>
+  <li>An output of this render that was removed stays out when Compare is pressed again. Right-click the list and choose <b>Bring back the removed outputs</b>; the next render brings its own.</li>
+  <li>While retouching, the image being retouched and the images painted from stay in the list.</li>
+  <li>The <b>Size</b> column gives each image's size in pixels. The <b>Change</b> column is there only with a sweep's variants in the list.</li>
+  <li>The files you add are in the list again the next time the program runs, as long as they are still on disk. Remove or Clear takes them out for good.</li>
+</ul>
 <h3>Three or four panes</h3>
 <p>The box beside Stack vertically sets the number of panes: 2, 3 or 4. Three stand side by side; four are two rows of two.</p>
 <ul>
@@ -443,7 +463,7 @@ li.aside { list-style:none; color:var(--dim); }
   <li>Frame here measures the frames themselves, so it also finds the right frame where the output is soft because the render chose a wrong one. Where a second frame is nearly as sharp (the far side of a translucent crystal), the status bar names that one too.</li>
   <li>On a spot without detail no frame stands out; the status bar says so and shows the frame the render chose there.</li>
   <li>While retouching, Frame here takes one click and then hands the left button back to the brush.</li>
-  <li>This works for the frames of the render the window shows, while no render is running. A frame file added with Add image is shown the same way.</li>
+  <li>This works for the frames of the render the window shows, while no render is running. A frame file added with Add image(s) is shown the same way.</li>
 </ul>
 <p>The source must be the size of the result. With any other image on the right the brush paints nothing: its circle turns red, and the status bar says so.</p>
 </section>
@@ -483,7 +503,7 @@ li.aside { list-style:none; color:var(--dim); }
 </ul>
 <table>
   <tr><th>Control</th><th>What it does</th></tr>
-  <tr><td>More detail</td><td>Low = a little more weak detail than the render kept; High = the most. Higher strengths can bring blobs or grain with the detail, so start at Medium and look.</td></tr>
+  <tr><td>More detail</td><td>Low = a little crisper than the render; High = the crispest. Each small feature is given its own frame, and the fade between frames is shorter. Higher strengths can bring grain or a hard edge with the detail, so start at Medium and look.</td></tr>
   <tr><td>Edge</td><td>The soft edge between a region and the image around it, in pixels. Auto = a tenth of the region's shorter side, between 8 and 64 px. To choose your own, measure in pixels: see <a href="#measuring">Scale bar and measuring</a>.</td></tr>
 </table>
 <ul>
@@ -597,7 +617,7 @@ li.aside { list-style:none; color:var(--dim); }
 <h2>Geometry report, Log and Hardware</h2>
 <p>Three panels share the bottom of the window; click a tab to bring one forward. View lists every panel so a closed one can be shown again.</p>
 <figure class="shot" data-img="geometry">
-  <figcaption><b>Geometry report</b>: frame count and size, the crop, the reference frame, the spread of scale over the stack, µm/px at the reference depth and over the stack depth (when Field of view is set), the output's field of view, the wobble and sharpness summary, and where the time went. Tools &gt; Copy geometry report copies it; Tools &gt; Copy report.json copies the full report.</figcaption>
+  <figcaption><b>Geometry report</b>: frame count and size, the crop, µm/px and the output's field of view (when Field of view is set), the spread of scale over the stack, how many frames are flagged as shifted, soft or warped, the time and the output folder. <b>Details</b> at its right adds the figures behind it: the reference frame, how the alignment went, µm/px over the stack depth, the wobble, sharpness, rolling shutter and banding figures, and where the time went. Tools &gt; Copy geometry report copies all of it; Tools &gt; Copy report.json copies the full report.</figcaption>
 </figure>
 <figure class="shot" data-img="hardware">
   <figcaption><b>Hardware</b>: per GPU its load, memory, temperature and PCIe link with the transfer rate; then the host RAM and how much of it holds frames. It comes forward when a render starts.</figcaption>
@@ -748,6 +768,10 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><kbd>D</kbd></td><td>Difference</td></tr>
   <tr><td><kbd>A</kbd> / <kbd>Shift+A</kbd></td><td>Align the right image with the left one / exactly for the part on screen</td></tr>
   <tr><td><kbd>PgDn</kbd> / <kbd>PgUp</kbd></td><td>Step the right pane through the list</td></tr>
+  <tr><td><kbd>↑</kbd> / <kbd>↓</kbd>, <kbd>Home</kbd> / <kbd>End</kbd> in the list</td><td>Show that row in the right pane</td></tr>
+  <tr><td><kbd>Enter</kbd> in the list</td><td>Show the row in the left pane</td></tr>
+  <tr><td><kbd>Ctrl+O</kbd></td><td>Add image(s)</td></tr>
+  <tr><td><kbd>Delete</kbd> in the list</td><td>Remove the selected images from the list</td></tr>
   <tr><td><kbd>R</kbd></td><td>Retouch</td></tr>
   <tr><td><kbd>[</kbd> <kbd>]</kbd> or <kbd>Ctrl</kbd> + wheel</td><td>Brush size</td></tr>
   <tr><td><kbd>Shift+M</kbd></td><td>Show mask</td></tr>

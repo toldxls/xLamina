@@ -377,7 +377,7 @@ void MainWindow::buildMenus() {
     bench->setStatusTip("Time the engine under different hardware settings and apply the fastest.");
     tools->addSeparator();
     tools->addAction("Copy &log", this, [this] { QApplication::clipboard()->setText(log_->toPlainText()); note("Log copied.", 3000); });
-    tools->addAction("Copy &geometry report", this, [this] { QApplication::clipboard()->setText(geometry_->text()); note("Geometry report copied.", 3000); });
+    tools->addAction("Copy &geometry report", this, [this] { QApplication::clipboard()->setText(geoFull_.isEmpty() ? geometry_->text() : geoFull_); note("Geometry report copied.", 3000); });
     tools->addAction("Copy report.&json", this, [this] {
         if (result_) { QApplication::clipboard()->setText(result_->reportJson); note("report.json copied.", 3000); }
     });
@@ -970,7 +970,30 @@ void MainWindow::buildUi() {
     geometry_ = new QLabel("—");
     geometry_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     geometry_->setMargin(6);
-    geo->setWidget(geometry_);
+    geometry_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    geometry_->setWordWrap(true);
+    {   // the short report, and a button for the figures behind it
+        QWidget* box = new QWidget;
+        QHBoxLayout* row = new QHBoxLayout(box);
+        row->setContentsMargins(0, 0, 6, 0);
+        row->addWidget(geometry_, 1);
+        geoDetails_ = new QToolButton;
+        geoDetails_->setText("Details");
+        geoDetails_->setCheckable(true);
+        geoDetails_->setEnabled(false);
+        geoDetails_->setToolTip("Checked = the report with all its figures: the alignment, each flag's numbers, where the time went.\n"
+                                "Unchecked = the short report. Tools > Copy geometry report copies all of it either way.");
+        geoDetails_->setChecked(appSettings().value("ui/geometryDetails", false).toBool());
+        connect(geoDetails_, &QToolButton::toggled, this, [this, geo](bool on) {
+            appSettings().setValue("ui/geometryDetails", on);
+            // the panel grows for the details by itself; back at the short report it gets the height it had
+            if (on) geoShortHeight_ = geo->height();
+            showGeometry();
+            if (!on && geoShortHeight_ > 0 && geo->isVisible() && !geo->isFloating()) resizeDocks({geo}, {geoShortHeight_}, Qt::Vertical);
+        });
+        row->addWidget(geoDetails_, 0, Qt::AlignTop);
+        geo->setWidget(box);
+    }
     addDockWidget(Qt::BottomDockWidgetArea, geo);
     QDockWidget* lg = new QDockWidget("Log", this);
     lg->setObjectName("log");
@@ -1945,6 +1968,7 @@ void MainWindow::twoUp() {
         connect(twoUp_, &CompareWindow::refineRequested, this, &MainWindow::refineRegions);
         connect(twoUp_, &CompareWindow::compositeRequested, this, &MainWindow::makeComposite);
         connect(twoUp_, &CompareWindow::helpRequested, this, [this](const QString& section) { openManual(section); });
+        connect(twoUp_, &CompareWindow::feedRequested, this, &MainWindow::feedCompare);   // outputs removed from its list, wanted again
         connect(twoUp_, &CompareWindow::refineCancelRequested, this, [this] { if (worker_.running()) worker_.cancel(); });
         connect(&worker_, &Worker::progress, twoUp_, &CompareWindow::regionsProgress);
         connect(twoUp_, &CompareWindow::unitsChanged, this, &MainWindow::setUnits);
@@ -2213,6 +2237,42 @@ void MainWindow::testRegions(const QString& spec, const QString& dir) {
                 if (f.size() == 1 && f[0] == "off") { twoUp_->setRetouch(false); log("retouch off: " + twoUp_->testState()); continue; }
                 if (f.size() == 1 && f[0] == "end") { QTimer::singleShot(300, this, &QWidget::close); return; }
                 if (f.size() == 1 && f[0] == "list") { log("list: " + twoUp_->testList()); continue; }   // the compare window's rows and what its panes show
+                // the list's own controls: "rows,NAME,NAME" selects, "rm" removes the selected, "clear,K" is the Clear menu's
+                // entry K, "sort,COLUMN,DOWN" a click on a heading (-1: as added), "side" the selected side by side,
+                // "tick,NAME,1" a row's box, "back" the removed outputs again, "feed" Compare pressed again
+                if (f.size() >= 2 && f[0] == "rows") { log("rows: " + twoUp_->testSelectRows(f.mid(1))); continue; }
+                if (f.size() == 1 && f[0] == "rm") { const QString l = twoUp_->testRemoveSelected(); log("remove: " + l + " | " + twoUp_->statusBar()->currentMessage()); continue; }
+                if (f.size() == 2 && f[0] == "clear") { const QString l = twoUp_->testClear(f[1].toInt()); log("clear: " + l + " | " + twoUp_->statusBar()->currentMessage()); continue; }
+                if (f.size() == 3 && f[0] == "sort") { log("sort: " + twoUp_->testSort(f[1].toInt(), f[2].toInt() != 0)); continue; }
+                if (f.size() == 1 && f[0] == "side") { log("side by side: " + twoUp_->testSideBySide()); continue; }
+                if (f.size() == 3 && f[0] == "tick") { log("tick: " + twoUp_->testTick(f[1], f[2].toInt() != 0)); continue; }
+                if (f.size() == 1 && f[0] == "back") { log("bring back: " + twoUp_->testBringBack()); continue; }
+                if (f.size() == 1 && f[0] == "feed") { feedCompare(); log("compare again: " + twoUp_->testList()); continue; }
+                // "mv,NAME[,NAME...],BEFORE" drags rows to before a row ("-": to the end), "drop,NAME,2" drops a row onto
+                // that pane (1 = the left one), "key,down" an arrow key in the list (up, down, home, end, enter), "cols"
+                // the headings on show with each row's pane mark and size
+                if (f.size() >= 3 && f[0] == "mv") { log("move: " + twoUp_->testMoveRows(f.mid(1, f.size() - 2), f.last() == "-" ? QString() : f.last())); continue; }
+                // "drag,NAME[,NAME...],OVER,1" the drag's own events in the list: dropped over that row's lower (1) or upper (0) half
+                if (f.size() >= 4 && f[0] == "drag") { log("drag in the list: " + twoUp_->testDragInList(f.mid(1, f.size() - 3), f[f.size() - 2], f.last() == "1")); continue; }
+                if (f.size() == 3 && f[0] == "drop") { log("drop on pane: " + twoUp_->testDropOnPane(f[1], f[2].toInt() - 1)); continue; }
+                if (f.size() == 2 && f[0] == "key") {
+                    const int k = f[1] == "up" ? Qt::Key_Up : f[1] == "down" ? Qt::Key_Down : f[1] == "home" ? Qt::Key_Home : f[1] == "end" ? Qt::Key_End : Qt::Key_Return;
+                    log("key " + f[1] + ": " + twoUp_->testArrow(k));
+                    continue;
+                }
+                if (f.size() == 1 && f[0] == "geo") {   // the geometry report, short and with its details; a picture of the main window with each
+                    log("geometry, short:\n" + geoBrief_);
+                    for (QWidget* w = geometry_; w; w = w->parentWidget()) if (auto* dock = qobject_cast<QDockWidget*>(w)) { dock->raise(); break; }
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    geoDetails_->setChecked(false);
+                    this->grab().save(QDir(dir).filePath("main_short.png"));
+                    geoDetails_->setChecked(true);
+                    for (int i = 0; i < 5; ++i) QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
+                    log("geometry, as shown with Details:\n" + geometry_->text());
+                    this->grab().save(QDir(dir).filePath("main_details.png"));
+                    continue;
+                }
+                if (f.size() == 1 && f[0] == "cols") { log("columns: " + twoUp_->testColumns()); continue; }
                 if (f.size() == 1 && f[0] == "again") {   // Render pressed again with the compare window open; its list when that render is done, then the end
                     render();
                     QTimer* again = new QTimer(this);
@@ -2815,27 +2875,53 @@ void MainWindow::setStatusGeometry(const JobResultData& d) {
     const bool sized = d.result.w > 0 && d.result.h > 0;
     const int ow = sized ? d.result.w : cw, oh = sized ? d.result.h : ch;
     const QString refName = A.ref >= 0 && A.ref < (int)A.paths.size() ? QString::fromStdWString(A.paths[A.ref].filename().wstring()) : QString("?");
-    QString g = QString("%1 frames %2 x %3 → %4 x %5%16 (crop L%6 R%7 T%8 B%9), reference %10 (frame %17), scale spread %11 %, "
-                        "%12/%13 pairs used, %14 outliers, NCC median %15")
-                    .arg(A.paths.size()).arg(A.W).arg(A.H).arg(ow).arg(oh).arg(A.rect[0]).arg(A.W - 1 - A.rect[2]).arg(A.rect[1])
-                    .arg(A.H - 1 - A.rect[3]).arg(refName).arg(100 * (A.smax / A.smin - 1), 0, 'f', 3)
-                    .arg(A.G.pairs_used).arg(A.G.pairs_total).arg(A.G.outliers).arg(A.G.ncc_median, 0, 'f', 4)
-                    .arg(sized && ow < cw - 3 ? " at half resolution" : "").arg(A.ref + 1);
-    if (const QString gaveUp = fallbackWords(d.result); !gaveUp.isEmpty()) g += QString("\nGPU memory was short: rendered %1").arg(gaveUp);
-    if (fov_->value() > 0) {
-        double upp = fov_->value() * 1000.0 / A.W;
-        g += QString("\n%1 µm/px at the reference depth, %2–%3 µm/px over the stack depth; output FOV %4 x %5 mm")
-                 .arg(upp, 0, 'f', 5).arg(upp * A.smin, 0, 'f', 5).arg(upp * A.smax, 0, 'f', 5)
-                 .arg(cw * upp / 1000, 0, 'f', 4).arg(ch * upp / 1000, 0, 'f', 4);
-    }
-    if (!wobble_.isEmpty()) g += "\n" + wobble_;
     const auto& R = d.result;
-    g += QString("\nalignment %1 s, fusion %2 s (pass 1 %3, depth %4, refine %5, compose %6, finalize %7, write %8), %9 frames/s in pass 1; %10")
-             .arg(A.seconds, 0, 'f', 1).arg(R.seconds, 0, 'f', 1).arg(R.pass1_seconds, 0, 'f', 1).arg(R.depth_seconds, 0, 'f', 1)
-             .arg(R.refine_seconds, 0, 'f', 1).arg(R.compose_seconds, 0, 'f', 1).arg(R.finalize_seconds, 0, 'f', 1).arg(R.write_seconds, 0, 'f', 1)
-             .arg(R.frames_per_second, 0, 'f', 0).arg(perfFromUi().summary());
-    g += QString("\nreport.json and the TIFFs in %1").arg(QDir::toNativeSeparators(d.outDir));
-    geometry_->setText(g);
+    // The short report: what was stacked, its scale, the frames to look at, the time and the place. The rest (how
+    // the alignment went, the figures behind each flag, where the time went) is under Details.
+    QString g = QString("%1 frames, %2 × %3 → %4 × %5%10 (crop L%6 R%7 T%8 B%9)")
+                    .arg(A.paths.size()).arg(A.W).arg(A.H).arg(ow).arg(oh).arg(A.rect[0]).arg(A.W - 1 - A.rect[2]).arg(A.rect[1])
+                    .arg(A.H - 1 - A.rect[3]).arg(sized && ow < cw - 3 ? " at half resolution" : "");
+    if (const QString gaveUp = fallbackWords(d.result); !gaveUp.isEmpty()) g += QString("\nGPU memory was short: rendered %1").arg(gaveUp);
+    const double spread = 100 * (A.smax / A.smin - 1);
+    const double upp = fov_->value() > 0 ? fov_->value() * 1000.0 / A.W : 0;
+    if (upp > 0)
+        g += QString("\n%1 µm/px, output FOV %2 × %3 mm; scale spread %4 %")
+                 .arg(upp, 0, 'f', 4).arg(cw * upp / 1000, 0, 'f', 3).arg(ch * upp / 1000, 0, 'f', 3).arg(spread, 0, 'f', 2);
+    else g += QString("\nScale spread %1 % (set Field of view for µm/px)").arg(spread, 0, 'f', 2);
+    {
+        QStringList flags;
+        if (!shifted_.isEmpty()) flags << QString("%1 shifted").arg(shifted_.size());
+        if (!soft_.isEmpty()) flags << QString("%1 soft").arg(soft_.size());
+        if (!warped_.isEmpty()) flags << QString("%1 warped").arg(warped_.size());
+        g += flags.isEmpty() ? QString("\nNo frames flagged") : QString("\nFrames flagged: %1 (coloured in the list; the Render menu unticks them)").arg(flags.join(", "));
+    }
+    g += QString("\nRendered in %1 s, into %2").arg(A.seconds + R.seconds, 0, 'f', 1).arg(QDir::toNativeSeparators(d.outDir));
+    QString more = QString("reference %1 (frame %2); %3/%4 pairs used, %5 outliers, NCC median %6")
+                       .arg(refName).arg(A.ref + 1).arg(A.G.pairs_used).arg(A.G.pairs_total).arg(A.G.outliers).arg(A.G.ncc_median, 0, 'f', 4);
+    if (upp > 0)
+        more += QString("\n%1 µm/px at the reference depth, %2–%3 µm/px over the stack depth")
+                    .arg(upp, 0, 'f', 5).arg(upp * A.smin, 0, 'f', 5).arg(upp * A.smax, 0, 'f', 5);
+    if (!wobble_.isEmpty()) more += "\n" + QString(wobble_).replace("; ", "\n");   // (a line for each: wobble, sharpness, rolling shutter, banding)
+    more += QString("\nalignment %1 s, fusion %2 s (pass 1 %3, depth %4, refine %5, compose %6, finalize %7, write %8), %9 frames/s in pass 1; %10")
+                .arg(A.seconds, 0, 'f', 1).arg(R.seconds, 0, 'f', 1).arg(R.pass1_seconds, 0, 'f', 1).arg(R.depth_seconds, 0, 'f', 1)
+                .arg(R.refine_seconds, 0, 'f', 1).arg(R.compose_seconds, 0, 'f', 1).arg(R.finalize_seconds, 0, 'f', 1).arg(R.write_seconds, 0, 'f', 1)
+                .arg(R.frames_per_second, 0, 'f', 0).arg(perfFromUi().summary());
+    more += "\nreport.json in the output folder has every frame's figures";
+    geoBrief_ = g;
+    geoFull_ = g + "\n" + more;
+    showGeometry();
+}
+
+// the report as the Details button has it: short, or with the figures behind it
+void MainWindow::showGeometry() {
+    const bool details = geoDetails_ && geoDetails_->isChecked();
+    geometry_->setText(geoBrief_.isEmpty() ? QString("—") : details ? geoFull_ : geoBrief_);
+    // (a label that wraps does not ask its panel for the height its lines need)
+    geometry_->setMinimumHeight(geometry_->heightForWidth(std::max(300, geometry_->width())));
+    if (geoDetails_) {
+        geoDetails_->setEnabled(!geoBrief_.isEmpty());
+        geoDetails_->setText(details ? "Less" : "Details");
+    }
 }
 
 // Per-frame wobble: each frame's shift (and scale, rotation) relative to the previous

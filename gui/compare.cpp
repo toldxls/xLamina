@@ -3,6 +3,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QDir>
+#include <QDrag>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -27,6 +28,7 @@
 #include <QTimer>
 #include <QListView>
 #include <QCheckBox>
+#include <QCollator>
 #include <QMenu>
 #include <QToolBar>
 #include <QToolButton>
@@ -52,6 +54,79 @@ using stackcore::tiff_probe;
 namespace {
 const int kKeepDecoded = 8;   // file-backed images held in memory (about 120 MB each at full resolution)
 const int kUndoDepth = 40;
+const char* kRowsMime = "application/x-xlamina-compare-rows";   // rows of the list being dragged
+
+// The list of images, with its rows draggable: within the list they are put in another place (a line shows where),
+// onto a pane the image is shown there (the window takes that drop). A drag of files from outside is not the
+// list's: it goes on to the window, as before.
+class RowList : public QTableWidget {
+public:
+    using QTableWidget::QTableWidget;
+    std::function<void(int)> moved;   // the selected rows were dropped before that row (the row count: at the end)
+
+protected:
+    void startDrag(Qt::DropActions) override {
+        if (!selectionModel() || selectionModel()->selectedRows(0).isEmpty()) return;
+        QMimeData* md = new QMimeData;
+        md->setData(kRowsMime, QByteArray("rows"));
+        QDrag* drag = new QDrag(this);
+        drag->setMimeData(md);
+        drag->exec(Qt::MoveAction | Qt::CopyAction, Qt::MoveAction);
+        line_ = -1;
+        viewport()->update();
+    }
+    void dragEnterEvent(QDragEnterEvent* e) override {
+        if (e->mimeData()->hasFormat(kRowsMime)) e->acceptProposedAction(); else e->ignore();
+    }
+    void dragMoveEvent(QDragMoveEvent* e) override {
+        if (!e->mimeData()->hasFormat(kRowsMime)) { e->ignore(); return; }
+        QTableWidget::dragMoveEvent(e);   // (the scrolling near the top and the bottom)
+        place(e->position().toPoint());
+        e->setDropAction(Qt::MoveAction);
+        e->accept();
+        viewport()->update();
+    }
+    void dragLeaveEvent(QDragLeaveEvent* e) override {
+        line_ = -1;
+        QTableWidget::dragLeaveEvent(e);
+        viewport()->update();
+    }
+    void dropEvent(QDropEvent* e) override {
+        if (!e->mimeData()->hasFormat(kRowsMime)) { e->ignore(); return; }
+        const int before = place(e->position().toPoint());
+        line_ = -1;
+        stopAutoScroll();
+        setState(NoState);
+        viewport()->update();
+        e->setDropAction(Qt::MoveAction);
+        e->accept();
+        if (moved) moved(before);
+    }
+    void paintEvent(QPaintEvent* e) override {
+        QTableWidget::paintEvent(e);
+        if (line_ < 0) return;
+        QPainter p(viewport());
+        p.setPen(QPen(palette().color(QPalette::Highlight), 2));
+        p.drawLine(0, line_, viewport()->width(), line_);
+    }
+
+private:
+    int line_ = -1;   // where the dragged rows would go: the line's height in the viewport
+    // the row the rows would be put before, for a cursor at p: the row under it, or the next when p is in its lower half
+    int place(const QPoint& p) {
+        const int r = rowAt(p.y());
+        if (r < 0) {   // under the last row
+            int last = rowCount() - 1;
+            while (last >= 0 && isRowHidden(last)) --last;
+            line_ = last >= 0 ? rowViewportPosition(last) + rowHeight(last) : 0;
+            return rowCount();
+        }
+        const int top = rowViewportPosition(r), h = rowHeight(r);
+        const bool after = p.y() > top + h / 2;
+        line_ = std::max(1, after ? top + h : top);
+        return after ? r + 1 : r;
+    }
+};
 }
 
 CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
@@ -66,13 +141,22 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
 
     QToolBar* tb = mainTb_ = addToolBar("Compare");
     tb->setMovable(false);
-    QAction* openSweep = tb->addAction("Open sweep…", this, &CompareWindow::openSweepDialog);
-    openSweep->setStatusTip("A folder written by a sweep (holds sweep.json): its B variants join the list.");
-    QAction* openImage = tb->addAction("Add image…", this, &CompareWindow::openImageDialog);
-    openImage->setStatusTip("Any TIFF, JPEG or PNG, for example another stacker's output.");
+    // what fills the list, first in the row and drawn as buttons (markRows): Add image(s) outlined and a size above
+    // the rest, as Open is in the main window; the two beside it with a fainter outline
+    QAction* openImage = tb->addAction("Add image(s)…", this, &CompareWindow::openImageDialog);
+    openImage->setShortcut(QKeySequence::Open);
+    openImage->setToolTip("Add images to the list (Ctrl+O): any TIFF, JPEG or PNG, for example another stacker's output.\n"
+                          "Several can be picked at once, and files can be dropped onto the window.");
     QAction* frames = tb->addAction("Add frames", this, &CompareWindow::addFrames);
     frames->setToolTip("Put every frame of the stack in the list. A frame is shown lined up with the outputs,\n"
                        "so it can be compared with them and painted from. PgUp / PgDn step through the list.");
+    QAction* openSweep = tb->addAction("Open sweep…", this, &CompareWindow::openSweepDialog);
+    openSweep->setToolTip("A folder written by a sweep (it holds sweep.json): its B variants join the list.");
+    for (QAction* a : {openImage, frames, openSweep})
+        if (QWidget* b = tb->widgetForAction(a)) {
+            b->setObjectName(a == openImage ? "lead" : "outline");
+            b->setCursor(Qt::PointingHandCursor);
+        }
     tb->addSeparator();
     flipAct_ = tb->addAction("Flip", this, &CompareWindow::flip);
     flipAct_->setShortcuts({QKeySequence(Qt::Key_Space), QKeySequence("F")});
@@ -272,8 +356,8 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     strength_ = new QComboBox;
     strength_->addItems({"Low", "Medium", "High"});
     strength_->setCurrentIndex(1);
-    strength_->setToolTip("How much weak detail the region keeps when it is rendered again (for the next region marked, and for the selected one).\n"
-                          "Low = a little more than the render, High = the most, with more risk of blobs and noise.");
+    strength_->setToolTip("How much finer the region is rendered again (for the next region marked, and for the selected one).\n"
+                          "Low = a little crisper than the render, High = the crispest, with more risk of grain and hard edges.");
     connect(strength_, QOverload<int>::of(&QComboBox::activated), this, [this](int s) {
         const int i = selectedRegion();
         if (i < 0 || refining_ || regions_[i].strength == s) return;
@@ -359,26 +443,61 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     });
 
     // the list of images: name, change vs base, and the sweep options (or where it came from)
-    list_ = new QTableWidget(0, 4);
-    list_->setHorizontalHeaderLabels({"Image", "Change", "Options", "+"});
-    list_->horizontalHeaderItem(3)->setToolTip("Tick two or more images of one size, then press Make composite under the list.");
-    list_->horizontalHeader()->moveSection(3, 0);   // the tick boxes first
-    list_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    list_->horizontalHeaderItem(1)->setToolTip("Share of B's pixels that differ from the base variant by more than 2 % of full scale: how much there is to see.");
-    list_->horizontalHeader()->setStretchLastSection(true);
-    list_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    list_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    RowList* rows = new RowList(0, kColumns);
+    list_ = rows;
+    list_->setHorizontalHeaderLabels({"Image", "Change", "From", "+", "Pane", "Size"});
+    list_->horizontalHeaderItem(kColTick)->setToolTip("Tick two or more images of one size, then press Make composite under the list.");
+    list_->horizontalHeaderItem(kColPane)->setToolTip("The pane that shows the image: L the left one, R the right one, 3 and 4 the others.");
+    list_->horizontalHeaderItem(kColSize)->setToolTip("The image's size in pixels. Images of one size can be flipped, painted from and compared pixel with pixel.");
+    list_->horizontalHeaderItem(kColChange)->setToolTip("Share of B's pixels that differ from the base variant by more than 2 % of full scale: how much there is to see.");
+    {   // on show in this order: the tick boxes, the pane, the name, the size, a sweep's change, where it is from
+        QHeaderView* h = list_->horizontalHeader();
+        int at = 0;
+        for (int c : {kColTick, kColPane, kColName, kColSize, kColChange, kColNote}) h->moveSection(h->visualIndex(c), at++);
+        for (int c : {kColTick, kColPane, kColName, kColSize, kColChange}) h->setSectionResizeMode(c, QHeaderView::ResizeToContents);
+        h->setStretchLastSection(true);
+    }
+    list_->setColumnHidden(kColChange, true);   // there with a sweep's variants in the list (rebuildList)
     list_->verticalHeader()->setVisible(false);
+    // rows are dragged to another place in the list, or onto a pane
+    list_->setDragEnabled(true);
+    list_->setAcceptDrops(true);
+    list_->setDragDropMode(QAbstractItemView::DragDrop);
+    list_->setDropIndicatorShown(false);   // (the list draws its own line between the rows)
+    rows->moved = [this](int before) { moveRows(selectedRows(), before); };
+    arrowTimer_ = new QTimer(this);
+    arrowTimer_->setSingleShot(true);
+    arrowTimer_->setInterval(140);
+    connect(arrowTimer_, &QTimer::timeout, this, &CompareWindow::showCurrentRow);
     list_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    list_->setSelectionMode(QAbstractItemView::SingleSelection);
+    list_->setSelectionMode(QAbstractItemView::ExtendedSelection);   // Ctrl + click adds a row, Shift + click a run of rows
     list_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    list_->setToolTip("Click: show in the right pane (with three or four panes: the pane clicked last). Double-click: show in the left pane.\n"
-                      "PgUp / PgDown step that pane through the list.");
+    list_->setToolTip("Click, or the arrow keys: show in the right pane (with three or four panes: the pane clicked last).\n"
+                      "Double-click, or Enter: show in the left pane. Drag a row onto a pane to show it there.\n"
+                      "Ctrl + click and Shift + click select several: Del removes them from the list, a right-click has more.\n"
+                      "Drag rows to put them in another order, or click a column's heading to sort.");
+    // a click on a heading sorts by that column: up, down, then back to the order the images were added in
+    list_->horizontalHeader()->setSortIndicatorClearable(true);
+    list_->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
+    list_->horizontalHeader()->setSortIndicatorShown(true);
+    connect(list_->horizontalHeader(), &QHeaderView::sortIndicatorChanged, this, [this](int column, Qt::SortOrder order) { if (!sorting_) sortEntries(column, order); });
+    list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(list_, &QWidget::customContextMenuRequested, this, &CompareWindow::listMenu);
+    connect(list_, &QTableWidget::itemSelectionChanged, this, [this] { updateListButtons(); });
+    {
+        QAction* del = new QAction(list_);
+        del->setShortcut(QKeySequence::Delete);
+        del->setShortcutContext(Qt::WidgetShortcut);
+        connect(del, &QAction::triggered, this, &CompareWindow::removeSelected);
+        list_->addAction(del);
+    }
     // A click fills the active pane; a double-click picks the image for the left pane. Qt sends the click first, so a
     // double-click changed both panes (and, while retouching, the image painted from): the pane the click filled
     // goes back to what it showed before the left one is set.
     connect(list_, &QTableWidget::cellClicked, this, [this](int row, int col) {
         if (col == 3) return;   // (a tick is not a pick)
+        // with Ctrl or Shift the click gathers rows: the panes stay as they are
+        if (QApplication::keyboardModifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) { clickRow_ = clickPrev_ = -1; return; }
         clickRow_ = row;
         clickPrev_ = sel_[active_];
         showIn(active_, row);
@@ -391,9 +510,28 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     });
     connect(list_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* it) {
         if (fillingList_ || !it || it->column() != 3 || it->row() >= entries_.size()) return;
-        entries_[it->row()].pick = it->checkState() == Qt::Checked;
+        const bool on = it->checkState() == Qt::Checked;
+        entries_[it->row()].pick = on;
+        // the tick of one of several selected rows is the tick of them all
+        if (const QList<int> rows = selectedRows(); rows.size() > 1 && rows.contains(it->row())) { tickSelected(on); return; }
         updateCompositeButton();
     });
+    removeBtn_ = new QPushButton("Remove");
+    removeBtn_->setToolTip("Take the selected images out of the list (Del). Files on disk are not touched.\n"
+                           "Ctrl + click and Shift + click select several.");
+    removeBtn_->setEnabled(false);
+    connect(removeBtn_, &QPushButton::clicked, this, &CompareWindow::removeSelected);
+    clearBtn_ = new QPushButton("Clear");   // (its menu's arrow has room in a push button)
+    clearBtn_->setToolTip("Empty the list, or take a kind of image out of it. Files on disk are not touched.");
+    {
+        QMenu* m = new QMenu(clearBtn_);
+        m->addAction("All images", this, [this] { clearList(0); });
+        m->addAction("All but the images on show", this, [this] { clearList(1); });
+        m->addSeparator();
+        clearFramesAct_ = m->addAction("The stack's frames", this, [this] { clearList(2); });
+        clearEarlierAct_ = m->addAction("Outputs of earlier renders", this, [this] { clearList(3); });
+        clearBtn_->setMenu(m);
+    }
     framesBtn_ = new QPushButton("Hide frames");
     framesBtn_->setToolTip("Takes the stack's frames out of the list and the panes' pickers, or puts them back.\n"
                            "The outputs and the added images stay; a pane showing a frame keeps it.");
@@ -545,7 +683,16 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
         QVBoxLayout* l = new QVBoxLayout(w);
         l->setContentsMargins(0, 0, 0, 0);
         l->setSpacing(2);
-        l->addWidget(framesBtn_);
+        {   // above the list: what takes images out of it on the left, the frames' switch on the right
+            QHBoxLayout* h = new QHBoxLayout;
+            h->setContentsMargins(2, 2, 2, 0);
+            h->setSpacing(4);
+            h->addWidget(removeBtn_);
+            h->addWidget(clearBtn_);
+            h->addStretch(1);
+            h->addWidget(framesBtn_);
+            l->addLayout(h);
+        }
         l->addWidget(list_, 1);
         l->addWidget(compositeBtn_);
         methodsBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -566,12 +713,19 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     statusBar()->addWidget(status_, 1);
     statusBar()->showMessage("Open a sweep folder or add images, then pick one for each pane. Space flips them; R retouches the left one from the right.");
 
-    connect(&loader_, &ThumbLoader::thumbnail, this, &CompareWindow::onLoaded);
+    // A read is asked for by a ticket, not by its row: a read that was stopped (rows removed, sorted or dragged
+    // meanwhile) may still deliver its picture, and that row number is another image's by then.
+    connect(&loader_, &ThumbLoader::thumbnail, this, [this](int ticket, QImage img) {
+        if (ticket != loadTicket_ || loading_ < 0) return;
+        onLoaded(loading_, img);
+    });
     QSettings s = appSettings();   // the same file as every other setting (it was the registry)
     restoreGeometry(s.value("compare/geometry").toByteArray());
     if (s.contains("compare/outer")) outer->restoreState(s.value("compare/outer").toByteArray());
     setPaneCount(s.value("compare/panes", 2).toInt());
     markRows();
+    // the files added in an earlier session, once the main window has given this one its outputs (they stay on top)
+    QTimer::singleShot(0, this, &CompareWindow::restoreFiles);
 }
 
 CompareWindow::~CompareWindow() { loader_.stop(); }
@@ -694,6 +848,7 @@ void CompareWindow::addEntry(Entry e) {
         }
         overlayFor_[0] = overlayFor_[1] = -1;   // the difference shown was the old image's
         const bool shown = onShow(i);
+        e.seq = entries_[i].seq;                // (its place in the order the images were added in stays)
         entries_[i] = std::move(e);
         rebuildList();
         if (shown) for (int p = 0; p < nPanes_; ++p) if (sel_[p] == i) refresh(p);
@@ -719,41 +874,91 @@ void CompareWindow::addEntry(Entry e) {
         e.name = named;
         if (j >= 0) { replace(j); return; }   // that very file again
     }
+    e.seq = nextSeq_++;
     entries_.push_back(std::move(e));
     rebuildList();
 }
 
+// From the main window (a comparison image, at every Compare): one that was removed from the list here stays out
+// until it is asked for again.
 void CompareWindow::addImage(const QString& name, const QImage& img, const QString& note, const QString& path) {
+    if (dismissed_.contains(name)) return;
+    addMemoryImage(name, img, note, path, true);
+}
+
+void CompareWindow::addMemoryImage(const QString& name, const QImage& img, const QString& note, const QString& path, bool fed) {
     if (img.isNull()) return;
     Entry e;
-    e.name = name; e.note = note; e.image = img; e.path = path; e.fileBacked = false;
+    e.name = name; e.note = note; e.image = img; e.path = path; e.fileBacked = false; e.fed = fed;
     addEntry(std::move(e));
 }
 
 void CompareWindow::addFile(const QString& name, const QString& path, const QString& note, double change) {
     Entry e;
     e.name = name; e.path = path; e.note = note; e.change = change;
+    // its size from the file's header, for the list (the picture is read when it is first shown)
+    if (const TiffInfo info = tiff_probe(path.toStdWString()); info.ok()) e.size = QSize((int)info.width, (int)info.height);
+    else e.size = QImageReader(path).size();
     addEntry(std::move(e));
+}
+
+QSize CompareWindow::sizeOf(const Entry& e) const { return e.image.isNull() ? e.size : e.image.size(); }
+
+QString CompareWindow::sizeText(const Entry& e) const {
+    const QSize s = sizeOf(e);
+    return s.isValid() && !s.isEmpty() ? QString("%1 × %2").arg(s.width()).arg(s.height()) : QString();
+}
+
+// each row's Pane cell: the panes on show that hold the image (L, R, 3, 4)
+void CompareWindow::markPanes() {
+    static const char* kMark[kPanes] = {"L", "R", "3", "4"};
+    const bool was = fillingList_;
+    fillingList_ = true;
+    for (int i = 0; i < entries_.size() && i < list_->rowCount(); ++i) {
+        QStringList m;
+        for (int p = 0; p < nPanes_; ++p) if (sel_[p] == i) m << kMark[p];
+        QTableWidgetItem* it = list_->item(i, kColPane);
+        if (it && it->text() != m.join(' ')) it->setText(m.join(' '));
+    }
+    fillingList_ = was;
 }
 
 void CompareWindow::rebuildList() {
     fillingList_ = true;
     list_->setRowCount(entries_.size());
+    bool sweep = false;
+    QFont bold = list_->font();
+    bold.setBold(true);
     for (int i = 0; i < entries_.size(); ++i) {
+        sweep |= entries_[i].change >= 0;
         auto* n = new QTableWidgetItem(entries_[i].name);
         n->setToolTip(entries_[i].path.isEmpty() ? entries_[i].note : QDir::toNativeSeparators(entries_[i].path));
-        list_->setItem(i, 0, n);
+        list_->setItem(i, kColName, n);
         auto* c = new QTableWidgetItem(entries_[i].change < 0 ? QString() : entries_[i].change == 0 ? QString("base") : QString("%1 %").arg(entries_[i].change, 0, 'f', 1));
         c->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        list_->setItem(i, 1, c);
-        list_->setItem(i, 2, new QTableWidgetItem(entries_[i].note));
+        list_->setItem(i, kColChange, c);
+        list_->setItem(i, kColNote, new QTableWidgetItem(entries_[i].note));
         auto* t = new QTableWidgetItem;
         t->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
         t->setCheckState(entries_[i].pick ? Qt::Checked : Qt::Unchecked);
         t->setToolTip("Ticked = goes into the composite");
-        list_->setItem(i, 3, t);
+        list_->setItem(i, kColTick, t);
+        auto* pn = new QTableWidgetItem;
+        pn->setTextAlignment(Qt::AlignCenter);
+        pn->setFont(bold);
+        pn->setForeground(QColor(120, 170, 255));   // (the comparing row's blue, light enough on either theme's selection)
+        list_->setItem(i, kColPane, pn);
+        auto* sz = new QTableWidgetItem(sizeText(entries_[i]));
+        sz->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        list_->setItem(i, kColSize, sz);
     }
+    // Change, and "Options" over the last column, belong to a sweep's variants: without one in the list the column
+    // is hidden and the last one says where each image is from
+    list_->setColumnHidden(kColChange, !sweep);
+    if (QTableWidgetItem* h = list_->horizontalHeaderItem(kColNote)) h->setText(sweep ? "Options" : "From");
     fillingList_ = false;
+    markPanes();
+    saveFiles();
     updateCompositeButton();
     for (int p = 0; p < kPanes; ++p) {
         pick_[p]->blockSignals(true);
@@ -763,6 +968,8 @@ void CompareWindow::rebuildList() {
         pick_[p]->blockSignals(false);
     }
     applyFramesHidden();
+    checkSortMark();
+    updateListButtons();
 }
 
 // The stack's frames out of the list and the pickers, or back: with a few hundred of them the outputs, the added images
@@ -1145,6 +1352,7 @@ void CompareWindow::showIn(int pane, int index) {
     pick_[pane]->blockSignals(true);
     pick_[pane]->setCurrentIndex(index);
     pick_[pane]->blockSignals(false);
+    markPanes();
     if (pane == 0) nameRegionRow();   // (before the image is there: a file still being read is not an output either)
     refresh(pane);
 }
@@ -1401,6 +1609,7 @@ void CompareWindow::depthHover(int pane, int x, int y) {
 void CompareWindow::flip() {
     if (rt_.on || sel_[0] < 0 || sel_[1] < 0) return;
     std::swap(sel_[0], sel_[1]);
+    markPanes();
     for (int p = 0; p < 2; ++p) {
         pick_[p]->blockSignals(true);
         pick_[p]->setCurrentIndex(sel_[p]);
@@ -1474,7 +1683,7 @@ void CompareWindow::startNextLoad() {
     Entry& e = entries_[loading_];
     e.loading = true;
     TiffInfo info = tiff_probe(e.path.toStdWString());
-    if (info.ok() && info.samples >= 3) { loader_.start({e.path}, 1 << 20, {loading_}); return; }
+    if (info.ok() && info.samples >= 3) { loader_.start({e.path}, 1 << 20, {++loadTicket_}); return; }
     // not a frame the engine reads as RGB (a PNG, a grey image): Windows decodes it, not a decoder shipped with the program
     QString why;
     QImage img = readImageViaWindows(e.path, &why);
@@ -1496,6 +1705,12 @@ void CompareWindow::onLoaded(int index, QImage image) {
                 if (cs.isValid()) { image.setColorSpace(cs); image.convertToColorSpace(QColorSpace::SRgb); }
             }
             if (!e.owner) e.image = image;   // (a file that became a frame's row meanwhile shows the lined-up frame)
+            if (QTableWidgetItem* sz = list_->item(index, kColSize); sz && !e.owner) {   // the size as read (a header may not have said)
+                const bool was = fillingList_;
+                fillingList_ = true;
+                sz->setText(sizeText(e));
+                fillingList_ = was;
+            }
         } else {
             for (int p = 0; p < nPanes_; ++p) if (sel_[p] == index) view_[p]->setLabel(e.name + " — could not be read");
         }
@@ -1656,7 +1871,7 @@ void CompareWindow::retouchToggle(bool on) {
         retouchStatus();
         // (it was done without a word: the saved "16-bit" TIFF then held 8-bit data)
         if (rt_.eight) refuse(QString("%1 is in memory at 8 bits only, so the retouched image will hold 8-bit data. "
-                                      "For the full 16 bits, add its TIFF with Add image… and retouch that.").arg(entries_[rt_.target].name), 12000);
+                                      "For the full 16 bits, add its TIFF with Add image(s)… and retouch that.").arg(entries_[rt_.target].name), 12000);
     } else {
         endStroke();
         if (!leaveAsked_ && !confirmLeaveRetouch("Leave Retouch?")) {
@@ -2124,14 +2339,10 @@ bool CompareWindow::saveResultTo(const QString& fn) {
 // ----------------------------------------------------------------------------- regions rendered again (Refine)
 
 namespace {
-// "More detail": the depth map's confidence ramp lowered inside the region, as a share of the render's own. A pixel
-// whose focus curve is weaker than the ramp is filled from its surroundings, which is what smooths faint detail away;
-// lowered for the whole image the same setting lets defocus blobs through elsewhere.
-//
-// That holds for a depth volume at 1/2 of the sensor or finer. At 1/4 the ramp changes nothing (the confidence is
-// there already): what smooths faint detail away, and blurs the background beside a crystal, is the fine focus's
-// short range around a coarse depth that is the neighbour's. There the strengths are 2, 3 and 5 times the render's
-// range. (Over a whole image the wide ranges draw arcs around crystals; at 1/2 they draw dark blobs.)
+// "More detail": see detailOptions for what the strengths set. With a depth volume at 1/2 of the sensor or finer
+// the depth map's confidence ramp is lowered inside the region too, as a share of the render's own: a pixel whose
+// focus curve is weaker than the ramp is filled from its surroundings, which smooths faint detail away (lowered for
+// the whole image the same setting lets defocus blobs through elsewhere). At 1/4 the ramp changes nothing.
 struct DetailStrength { const char* name; double factor; };
 const DetailStrength kDetail[3] = {{"low", 0.9}, {"medium", 0.7}, {"high", 0.35}};
 const double kRegionMargin = 512;   // sensor px rendered around a region (run_region's margin)
@@ -2139,14 +2350,22 @@ const double kRegionMargin = 512;   // sensor px rendered around a region (run_r
 std::vector<std::pair<std::string, std::string>> detailOptions(int strength, const stackcore::StackOptions& so) {
     auto num = [](double v) { return QString::number(v, 'g', 4).toStdString(); };
     strength = std::clamp(strength, 0, 2);
-    if (so.po.depth_fraction < 0.4) {
-        static const int kTimes[3] = {2, 3, 5};
-        const int r = so.refine_r < 0 ? 24 : std::max(12, so.refine_r);   // (-1: from the stack, 12 to 60)
-        return {{"--refine-r", num(r * kTimes[strength])}};
+    // What gives a region more detail, measured (12/06, a 64-frame stack, three regions): the fine focus read through
+    // a smaller window, so that each small feature gets its own frame, and a shorter fade between the frames'
+    // areas. 5 to 10 % more fine detail on crystals and needles, 10 to 25 % of a region's pixels changed. The wider
+    // range used here before changed under 1 % of them at any strength. Over a whole image the small window costs
+    // detail elsewhere and hardens the halo's edge, which is why it is a region's setting and not the render's.
+    static const double kWindow[3] = {0.5, 0.28, 0.17}, kFade[3] = {2, 1, 1};
+    std::vector<std::pair<std::string, std::string>> o = {
+        {"--refine-fm-px", num(std::max(1.0, so.refine_fm_px * kWindow[strength]))},
+        {"--b-fade", num(std::min(so.b_fade, kFade[strength]))}};
+    if (so.po.depth_fraction >= 0.4) {   // and the render's own confidence ramp, lowered
+        const stackcore::DepthParams dflt;
+        const double lo = so.conf_lo > 0 ? so.conf_lo : dflt.c_lo, hi = so.conf_hi > 0 ? so.conf_hi : dflt.c_hi;
+        o.push_back({"--conf-lo", num(lo * kDetail[strength].factor)});
+        o.push_back({"--conf-hi", num(hi * kDetail[strength].factor)});
     }
-    const stackcore::DepthParams dflt;   // the render's own ramp, lowered
-    const double lo = so.conf_lo > 0 ? so.conf_lo : dflt.c_lo, hi = so.conf_hi > 0 ? so.conf_hi : dflt.c_hi;
-    return {{"--conf-lo", num(lo * kDetail[strength].factor)}, {"--conf-hi", num(hi * kDetail[strength].factor)}};
+    return o;
 }
 
 // a box blur of radius r, twice, over a w x h plane: the soft edge of a region's share
@@ -2201,6 +2420,8 @@ int CompareWindow::ensureFrameEntry(int k) {
     e.owner = render_.get();
     e.frame = k;
     e.frameFile = file;
+    e.size = QSize(render_->result.w, render_->result.h);   // lined up, it is on the render's grid
+    e.seq = nextSeq_++;
     entries_.push_back(std::move(e));
     return entries_.size() - 1;
 }
@@ -2274,6 +2495,7 @@ int CompareWindow::adoptFrame(int i) {
     e.owner = render_.get();
     e.frame = k;
     e.frameFile = file;
+    e.size = QSize(R.w, R.h);
     recent_.removeAll(i);
     loadQueue_.removeAll(i);
     rebuildList();
@@ -2456,7 +2678,96 @@ bool CompareWindow::eventFilter(QObject* o, QEvent* e) {
             return true;
         }
     }
+    // In the list the arrow keys (Home and End too) show the row they move to, in the pane a click would fill; Enter
+    // shows it in the left pane, as a double-click does. With Shift or Ctrl held the keys gather rows, as the clicks do.
+    if (o == list_ && e->type() == QEvent::KeyPress) {
+        auto* ke = static_cast<QKeyEvent*>(e);
+        const bool plain = !(ke->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier));
+        if (plain && (ke->key() == Qt::Key_Home || ke->key() == Qt::Key_End)) {
+            // the first and the last row on show (in a table these keys go along the row, which here is one image)
+            int r = ke->key() == Qt::Key_Home ? 0 : list_->rowCount() - 1;
+            const int d = ke->key() == Qt::Key_Home ? 1 : -1;
+            while (r >= 0 && r < list_->rowCount() && list_->isRowHidden(r)) r += d;
+            if (r >= 0 && r < list_->rowCount()) { list_->selectRow(r); list_->scrollToItem(list_->item(r, kColName)); showCurrentRow(); }
+            return true;
+        }
+        if (plain && (ke->key() == Qt::Key_Up || ke->key() == Qt::Key_Down)) {
+            // (the list moves first; a key held down shows the row it stops on, not every image on the way)
+            if (ke->isAutoRepeat()) arrowTimer_->start();
+            else { arrowTimer_->stop(); QMetaObject::invokeMethod(this, &CompareWindow::showCurrentRow, Qt::QueuedConnection); }
+        } else if (plain && (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter)) {
+            const int r = list_->currentRow();
+            if (r >= 0 && r < entries_.size() && !list_->isRowHidden(r)) pickLeft(r);
+            return true;
+        }
+    }
     return QMainWindow::eventFilter(o, e);
+}
+
+void CompareWindow::showCurrentRow() {
+    const int r = list_->currentRow();
+    if (r < 0 || r >= entries_.size() || list_->isRowHidden(r) || r == sel_[active_]) return;
+    clickRow_ = clickPrev_ = -1;
+    showIn(active_, r);
+}
+
+// Rows dragged to another place in the list: they go, in the order they stand in, to before row `before`. The order
+// made this way is the list's own from then on: what the third click on a heading comes back to.
+void CompareWindow::moveRows(const QList<int>& rows, int before) {
+    if (rows.isEmpty()) return;
+    if (refining_ || compositing_) {
+        refuse(QString("%1 is running: move rows when it has finished.").arg(refining_ ? "Refine" : "A composite"), 6000);
+        return;
+    }
+    const int n = entries_.size();
+    QList<int> order;
+    for (int i = 0; i <= n; ++i) {
+        if (i == std::clamp(before, 0, n)) order << rows;
+        if (i < n && !rows.contains(i)) order << i;
+    }
+    if (order.size() != n) return;
+    bool same = true;
+    for (int k = 0; k < n; ++k) same &= order[k] == k;
+    if (same) return;   // dropped where they were
+    QList<int> to(n);
+    for (int k = 0; k < n; ++k) { to[order[k]] = k; entries_[order[k]].seq = (quint64)k + 1; }
+    nextSeq_ = (quint64)n + 1;
+    if (remapEntries(to)) statusBar()->showMessage(QString("%1 moved. A click on a heading sorts; its third click comes back to this order.").arg(rows.size() == 1 ? QString("1 row") : QString("%1 rows").arg(rows.size())), 7000);
+    else checkSortMark();
+}
+
+// ----------------------------------------------------------------------------- the added files, kept between sessions
+
+void CompareWindow::saveFiles() {
+    if (!filesRestored_) return;   // (before the kept ones are read there is nothing to write over them)
+    QStringList items;
+    for (const Entry& e : entries_) {
+        if (!e.fileBacked || e.path.isEmpty()) continue;
+        QJsonObject o{{"name", e.name}, {"path", e.path}, {"note", e.note}};
+        if (e.change >= 0) o["change"] = e.change;
+        items << QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
+    }
+    QSettings s = appSettings();
+    if (s.value("compare/files").toStringList() != items) s.setValue("compare/files", items);
+}
+
+void CompareWindow::restoreFiles() {
+    if (filesRestored_) return;
+    const QStringList items = appSettings().value("compare/files").toStringList();
+    int back = 0;
+    for (const QString& it : items) {
+        const QJsonObject o = QJsonDocument::fromJson(it.toUtf8()).object();
+        const QString path = o.value("path").toString(), name = o.value("name").toString();
+        if (path.isEmpty() || name.isEmpty() || !QFileInfo::exists(path)) continue;   // (moved or deleted since)
+        bool there = false;
+        for (const Entry& e : entries_) there |= e.fileBacked && sameFile(e.path, path);
+        if (there) continue;
+        addFile(name, path, o.value("note").toString(), o.value("change").toDouble(-1));
+        ++back;
+    }
+    filesRestored_ = true;
+    saveFiles();   // (without the ones that are gone)
+    if (back) statusBar()->showMessage(QString("%1 from last time %2 in the list. Remove or Clear takes them out.").arg(back == 1 ? QString("1 image") : QString("%1 images").arg(back), back == 1 ? "is" : "are"), 9000);
 }
 
 void CompareWindow::showNames() {
@@ -2492,6 +2803,7 @@ void CompareWindow::setPaneCount(int n) {
     }
     updateDepthTools();
     showNames();
+    markPanes();
     QSettings s = appSettings();
     if (s.value("compare/panes", 2).toInt() != n) s.setValue("compare/panes", n);
 }
@@ -2503,6 +2815,7 @@ void CompareWindow::setRender(std::shared_ptr<JobResultData> render, const QColo
     render_ = render && render->rc == 0 && render->stack ? render : nullptr;
     space_ = space;
     if (render_.get() != was) {
+        dismissed_.clear();   // what was removed from the list was the other render's
         const quint64 wasId = renderId_;
         renderId_ = render_ ? nextRenderId_++ : 0;
         // The outputs of the render before stay in the list, under their name with that render's time: the new
@@ -2577,6 +2890,7 @@ bool CompareWindow::refinable(int i) const {
 }
 
 void CompareWindow::addOutput(const QString& name, const QImage& img, const QString& path) {
+    if (dismissed_.contains(name)) return;   // removed from the list here: out until it is asked for again, or the next render
     if (img.isNull() || !render_) { addImage(name, img, "this render", path); return; }
     Entry e;
     e.name = name; e.note = "this render"; e.image = img; e.fileBacked = false;
@@ -2604,34 +2918,373 @@ void CompareWindow::removeEntries(const std::function<bool(const Entry&, int)>& 
     QList<int> to(entries_.size(), -1);
     int keep = 0;
     for (int i = 0; i < entries_.size(); ++i) if (!gone(entries_[i], i)) to[i] = keep++;
-    if (keep == entries_.size()) return;
+    remapEntries(to);
+}
+
+bool CompareWindow::remapEntries(const QList<int>& to) {
+    const int n = entries_.size();
+    if (to.size() != n) return false;
+    int keep = 0;
+    bool same = true;
+    for (int i = 0; i < n; ++i) { if (to[i] >= 0) ++keep; if (to[i] != i) same = false; }
+    if (same) return false;
+    const bool removed = keep < n;
+    QList<int> selected;
+    for (int r : selectedRows()) if (to[r] >= 0) selected << to[r];
+    const int current = list_->currentRow() >= 0 && list_->currentRow() < n ? to[list_->currentRow()] : -1;
     loader_.stop();   // (a read under way is for a row by its number; the panes ask again below)
+    ++loadTicket_;    // (and what it may still deliver is not taken)
     loading_ = -1;
     loadQueue_.clear();
-    QList<Entry> kept;
-    for (int i = 0; i < entries_.size(); ++i) {
+    QList<Entry> next(keep);
+    for (int i = 0; i < n; ++i) {
         entries_[i].loading = false;
-        if (to[i] >= 0) kept.push_back(std::move(entries_[i]));
+        if (to[i] >= 0) next[to[i]] = std::move(entries_[i]);
     }
-    entries_ = std::move(kept);
+    entries_ = std::move(next);
+    auto at = [&to](int i) { return i >= 0 && i < to.size() ? to[i] : -1; };
     for (int p = 0; p < kPanes; ++p) {
-        sel_[p] = sel_[p] >= 0 && sel_[p] < to.size() ? to[sel_[p]] : -1;
+        sel_[p] = at(sel_[p]);
         if (sel_[p] < 0) { view_[p]->setImage(QImage(), false); view_[p]->setLabel({}); view_[p]->setOverlay(QImage()); }
     }
     QList<int> recent, aligned;
-    for (int i : recent_) if (i >= 0 && i < to.size() && to[i] >= 0) recent << to[i];
-    for (int i : alignedRecent_) if (i >= 0 && i < to.size() && to[i] >= 0) aligned << to[i];
+    for (int i : recent_) if (at(i) >= 0) recent << at(i);
+    for (int i : alignedRecent_) if (at(i) >= 0) aligned << at(i);
     recent_ = recent;
     alignedRecent_ = aligned;
-    overlayFor_[0] = overlayFor_[1] = -1;
-    align_ = {};
-    regions_.clear();
-    jobMap_.clear();
+    if (rt_.on) {   // (the rows a retouch works with are never among those removed: removeRows)
+        rt_.target = at(rt_.target);
+        rt_.source = at(rt_.source);
+        for (Layer& l : rt_.layers) l.source = at(l.source);
+    } else {
+        regions_.clear();
+        jobMap_.clear();
+    }
+    for (int& o : overlayFor_) o = at(o);   // (the difference on show is still that of the two images, wherever their rows went)
+    if (removed) align_ = {};
     clickRow_ = clickPrev_ = -1;
     rebuildList();
-    for (int p = 0; p < nPanes_; ++p) if (sel_[p] >= 0 && entries_[sel_[p]].image.isNull()) refresh(p);   // (its read was stopped above)
-    showRegions();
+    selectRows(selected);
+    if (current >= 0) list_->setCurrentCell(current, kColName, QItemSelectionModel::NoUpdate);   // the arrow keys go on from the row they were on
+    for (int p = rt_.on ? 1 : 0; p < nPanes_; ++p) if (sel_[p] >= 0 && entries_[sel_[p]].image.isNull()) refresh(p);   // (its read was stopped above)
+    if (!rt_.on) showRegions();
     showNames();
+    if (removed) {   // a pane may have lost its image: the difference and the depth map's tools go with it
+        updateOverlay();
+        updateDepthTools();
+        if (frameHereAct_->isChecked()) for (ImageView* v : view_) v->setPrecise(true);
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------- the list: selecting, removing, sorting
+
+QList<int> CompareWindow::selectedRows() const {
+    QList<int> rows;
+    if (!list_ || !list_->selectionModel()) return rows;
+    for (const QModelIndex& ix : list_->selectionModel()->selectedRows(0))
+        if (ix.row() < entries_.size() && !list_->isRowHidden(ix.row())) rows << ix.row();
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+void CompareWindow::selectRows(const QList<int>& rows) {
+    list_->clearSelection();
+    list_->setCurrentCell(-1, -1, QItemSelectionModel::NoUpdate);   // (the cell that had the keyboard is another image's row now)
+    for (int r : rows)
+        if (r >= 0 && r < list_->rowCount())
+            list_->selectionModel()->select(list_->model()->index(r, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    updateListButtons();
+}
+
+void CompareWindow::updateListButtons() {
+    if (!clearEarlierAct_) return;   // (the list is made before its buttons)
+    const int n = selectedRows().size();
+    removeBtn_->setEnabled(n > 0);
+    removeBtn_->setText(n > 1 ? QString("Remove (%1)").arg(n) : QString("Remove"));
+    bool frames = false, earlier = false;
+    for (const Entry& e : entries_) { frames |= e.owner != nullptr; earlier |= e.render && e.render != renderId_; }
+    clearBtn_->setEnabled(!entries_.isEmpty());
+    clearFramesAct_->setEnabled(frames);
+    clearEarlierAct_->setEnabled(earlier);
+}
+
+// Removed from the list, can the image be had again? A file can be added again and a frame made again; this render's
+// outputs and the comparison images come from the main window when asked; an image made here is safe when its file
+// still holds it. What is left is in memory only: an earlier render's output whose file was replaced, a composite
+// that could not be written.
+bool CompareWindow::comesBack(const Entry& e) const {
+    if (e.fileBacked || e.owner || e.fed) return true;
+    if (e.render && e.render == renderId_) return true;
+    if (e.path.isEmpty() || !QFileInfo::exists(e.path)) return false;
+    return !e.fileTime.isValid() || QFileInfo(e.path).lastModified() == e.fileTime;
+}
+
+void CompareWindow::removeRows(const QList<int>& rows) {
+    if (rows.isEmpty()) return;
+    if (refining_ || compositing_) {
+        refuse(QString("%1 is running: take images out of the list when it has finished.").arg(refining_ ? "Refine" : "A composite"), 7000);
+        return;
+    }
+    // the image being retouched and the images painted from stay while Retouch is on
+    QList<int> go;
+    int held = 0;
+    for (int i : rows) {
+        if (i < 0 || i >= entries_.size()) continue;
+        bool used = rt_.on && (i == rt_.target || i == rt_.source);
+        if (rt_.on) for (const Layer& l : rt_.layers) used |= l.source == i;
+        if (used) ++held; else go << i;
+    }
+    if (go.isEmpty()) {
+        if (held) refuse("The image being retouched and the images painted from stay in the list while Retouch is on.", 8000);
+        return;
+    }
+    QStringList lost;
+    for (int i : go) if (!comesBack(entries_[i])) lost << entries_[i].name;
+    if (!lost.isEmpty()) {
+        QStringList shown = lost.mid(0, 8);
+        if (lost.size() > 8) shown << QString("… and %1 more").arg(lost.size() - 8);
+        QMessageBox box(QMessageBox::Question, "xLamina",
+                        QString("Remove %1 from the list?\n\nHeld in memory only, with no file to add again:\n\n  • %2")
+                            .arg(go.size() == 1 ? entries_[go.first()].name : QString("%1 images").arg(go.size()), shown.join("\n  • ")),
+                        QMessageBox::Cancel, this);
+        QPushButton* yes = box.addButton("Remove", QMessageBox::DestructiveRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() != yes) return;
+    }
+    bool fed = false;
+    QList<int> to(entries_.size(), 0);
+    for (int i : go) {
+        const Entry& e = entries_[i];
+        if (e.fed || (e.render && e.render == renderId_)) { dismissed_ << e.name; fed = true; }
+        to[i] = -1;
+    }
+    int keep = 0;
+    for (int i = 0; i < to.size(); ++i) if (to[i] >= 0) to[i] = keep++;
+    const int n = go.size();
+    remapEntries(to);
+    statusBar()->showMessage(QString("%1 removed from the list%2.%3%4")
+                                 .arg(n == 1 ? QString("1 image") : QString("%1 images").arg(n), lost.isEmpty() ? QString("; files on disk are not touched") : QString(),
+                                      held ? QString(" %1 in use by the retouch stayed.").arg(held) : QString(),
+                                      fed ? QString(" A right-click in the list has Bring back, for the outputs removed.") : QString()), 12000);
+}
+
+void CompareWindow::removeSelected() { removeRows(selectedRows()); }
+
+void CompareWindow::clearList(int what) {
+    QList<int> rows;
+    for (int i = 0; i < entries_.size(); ++i) {
+        const Entry& e = entries_[i];
+        if (what == 0 || (what == 1 && !onShow(i)) || (what == 2 && e.owner) || (what == 3 && e.render && e.render != renderId_)) rows << i;
+    }
+    if (rows.isEmpty()) { statusBar()->showMessage("Nothing of that kind is in the list.", 5000); return; }
+    removeRows(rows);
+}
+
+void CompareWindow::bringBack() {
+    if (dismissed_.isEmpty()) return;
+    dismissed_.clear();
+    emit feedRequested();   // the main window gives its outputs, comparison images and depth map again
+    // a pane left empty by the removal takes the first image that no pane shows
+    for (int p = 0; p < 2 && !rt_.on; ++p) {
+        if (sel_[p] >= 0) continue;
+        for (int i = 0; i < entries_.size(); ++i)
+            if (!onShow(i) && !entries_[i].owner && entries_[i].name != "depth") { showIn(p, i); break; }
+    }
+}
+
+// The selected images side by side: two, three or four panes, filled in the list's order.
+void CompareWindow::showSelected() {
+    const QList<int> rows = selectedRows();
+    if (rows.size() < 2 || rows.size() > kPanes) { refuse(QString("Select two to %1 images in the list (Ctrl + click), then show them side by side.").arg((int)kPanes), 7000); return; }
+    if (rt_.on) { refuse("The left pane is the retouch result: leave Retouch to fill the panes from the list.", 7000); return; }
+    setPaneCount(rows.size());
+    for (int p = 0; p < rows.size(); ++p) showIn(p, rows[p]);
+}
+
+void CompareWindow::tickSelected(bool on) {
+    const QList<int> rows = selectedRows();
+    fillingList_ = true;
+    for (int i : rows) {
+        entries_[i].pick = on;
+        if (QTableWidgetItem* t = list_->item(i, 3)) t->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+    }
+    fillingList_ = false;
+    updateCompositeButton();
+}
+
+void CompareWindow::listMenu(const QPoint& at) {
+    // a right-click on a row outside the selection picks that row alone, as Explorer does
+    if (QTableWidgetItem* it = list_->itemAt(at); it && !selectedRows().contains(it->row())) selectRows({it->row()});
+    const QList<int> rows = selectedRows();
+    QMenu m(this);
+    if (rows.size() == 1) {
+        const int i = rows.first();
+        m.addAction("Show in the left pane", this, [this, i] { pickLeft(i); });
+        m.addAction(nPanes_ > 2 ? QString("Show in pane %1").arg(active_ + 1) : QString("Show in the right pane"), this, [this, i] { showIn(active_, i); });
+    } else if (rows.size() >= 2 && rows.size() <= kPanes) {
+        m.addAction(QString("Show these %1 side by side").arg(rows.size()), this, &CompareWindow::showSelected);
+    }
+    if (!rows.isEmpty()) {
+        bool all = true;
+        for (int i : rows) all &= entries_[i].pick;
+        m.addSeparator();
+        m.addAction(all ? "Untick for the composite" : "Tick for the composite", this, [this, all] { tickSelected(!all); });
+        m.addSeparator();
+        m.addAction(rows.size() == 1 ? QString("Remove from the list\tDel") : QString("Remove %1 from the list\tDel").arg(rows.size()), this, &CompareWindow::removeSelected);
+    }
+    if (!entries_.isEmpty()) {
+        m.addAction("Select all\tCtrl+A", this, [this] { QList<int> every; for (int i = 0; i < entries_.size(); ++i) if (!list_->isRowHidden(i)) every << i; selectRows(every); });
+    }
+    if (!dismissed_.isEmpty()) {
+        m.addSeparator();
+        m.addAction(QString("Bring back the removed outputs (%1)").arg(dismissed_.size()), this, &CompareWindow::bringBack);
+    }
+    if (m.isEmpty()) return;
+    m.exec(list_->viewport()->mapToGlobal(at));
+}
+
+// By a column: the names as Explorer orders them (IMG_9 before IMG_10), the change, the options, the ticks; rows
+// alike keep the order they were added in.
+bool CompareWindow::entryLess(int column, const Entry& a, const Entry& b) const {
+    static const QCollator natural = [] { QCollator c; c.setNumericMode(true); c.setCaseSensitivity(Qt::CaseInsensitive); return c; }();
+    int c = 0;
+    if (column == 0) c = natural.compare(a.name, b.name);
+    else if (column == 1) c = a.change == b.change ? 0 : a.change < 0 ? 1 : b.change < 0 ? -1 : a.change < b.change ? -1 : 1;   // (no figure: after those with one)
+    else if (column == 2) c = natural.compare(a.note, b.note);
+    else if (column == 3) c = a.pick == b.pick ? 0 : a.pick ? -1 : 1;                                                           // (the ticked ones first)
+    else if (column == kColSize) {                                                                                               // by pixels, then by width
+        const QSize sa = sizeOf(a), sb = sizeOf(b);
+        const qint64 pa = sa.isValid() ? (qint64)sa.width() * sa.height() : -1, pb = sb.isValid() ? (qint64)sb.width() * sb.height() : -1;
+        c = pa != pb ? (pa < pb ? -1 : 1) : sa.width() != sb.width() ? (sa.width() < sb.width() ? -1 : 1) : 0;
+    }
+    return c != 0 ? c < 0 : a.seq < b.seq;
+}
+
+void CompareWindow::sortEntries(int column, Qt::SortOrder order) {
+    if (refining_ || compositing_) {
+        refuse(QString("%1 is running: sort the list when it has finished.").arg(refining_ ? "Refine" : "A composite"), 6000);
+        checkSortMark();
+        return;
+    }
+    if (column == kColPane) { checkSortMark(); return; }   // (what the panes show changes with every click: not an order to keep)
+    const int n = entries_.size();
+    QList<int> idx(n);
+    for (int i = 0; i < n; ++i) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) {
+        if (column < 0) return entries_[x].seq < entries_[y].seq;
+        return order == Qt::DescendingOrder ? entryLess(column, entries_[y], entries_[x]) : entryLess(column, entries_[x], entries_[y]);
+    });
+    QList<int> to(n);
+    for (int k = 0; k < n; ++k) to[idx[k]] = k;
+    remapEntries(to);
+    static const char* kBy[kColumns] = {"name", "change", "where they are from", "tick", "pane", "size"};
+    statusBar()->showMessage(column < 0 || column >= kColumns ? QString("The list is in the order the images were added in, or dragged into.")
+                             : QString("Sorted by %1%2. A third click on the heading gives the order they were added in.").arg(kBy[column], order == Qt::DescendingOrder ? ", downwards" : ""), 7000);
+}
+
+// The heading's arrow says the rows are in that order: it goes when they no longer are (an image added at the end).
+void CompareWindow::checkSortMark() {
+    QHeaderView* h = list_->horizontalHeader();
+    const int column = h->sortIndicatorSection();
+    if (column < 0) return;
+    const bool down = h->sortIndicatorOrder() == Qt::DescendingOrder;
+    bool sorted = column < kColumns && column != kColPane;
+    for (int i = 1; i < entries_.size() && sorted; ++i)
+        if (down ? entryLess(column, entries_[i - 1], entries_[i]) : entryLess(column, entries_[i], entries_[i - 1])) sorted = false;
+    if (sorted) return;
+    sorting_ = true;
+    h->setSortIndicator(-1, Qt::AscendingOrder);
+    sorting_ = false;
+}
+
+QString CompareWindow::testSelectRows(const QStringList& names) {
+    QList<int> rows;
+    for (const QString& n : names) if (const int i = indexOf(n); i >= 0) rows << i;
+    selectRows(rows);
+    return QString("%1 selected | button \"%2\" %3").arg(selectedRows().size()).arg(removeBtn_->text(), removeBtn_->isEnabled() ? "on" : "off");
+}
+
+QString CompareWindow::testMoveRows(const QStringList& names, const QString& before) {
+    QList<int> rows;
+    for (const QString& n : names) if (const int i = indexOf(n); i >= 0) rows << i;
+    std::sort(rows.begin(), rows.end());
+    const int at = before.isEmpty() ? entries_.size() : indexOf(before);
+    if (at >= 0) moveRows(rows, at);
+    return testList();
+}
+
+// rows dragged within the list, as the drag delivers it to the list: enter, move and drop over a row's upper or
+// lower half (the list's own handlers, which find the place and draw the line)
+QString CompareWindow::testDragInList(const QStringList& names, const QString& over, bool lowerHalf) {
+    QList<int> rows;
+    for (const QString& n : names) if (const int i = indexOf(n); i >= 0) rows << i;
+    const int t = indexOf(over);
+    if (rows.isEmpty() || t < 0) return "no such row";
+    selectRows(rows);
+    const QRect r = list_->visualItemRect(list_->item(t, kColName));
+    const QPoint at(r.center().x(), lowerHalf ? r.bottom() - 2 : r.top() + 2);
+    QMimeData md;
+    md.setData(kRowsMime, QByteArray("rows"));
+    const Qt::DropActions acts = Qt::MoveAction | Qt::CopyAction;
+    QDragEnterEvent enter(at, acts, &md, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(list_->viewport(), &enter);
+    QDragMoveEvent move(at, acts, &md, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(list_->viewport(), &move);
+    QDropEvent drop(at, acts, &md, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(list_->viewport(), &drop);
+    return QString("%1 | entered %2 moved %3 dropped %4 | %5").arg(testList()).arg(enter.isAccepted() ? 1 : 0).arg(move.isAccepted() ? 1 : 0).arg(drop.isAccepted() ? 1 : 0).arg(statusBar()->currentMessage());
+}
+
+// a row dropped onto a pane, as the drag delivers it: the window's own drop handler, at the middle of the pane
+QString CompareWindow::testDropOnPane(const QString& name, int pane) {
+    const int i = indexOf(name);
+    if (i < 0 || pane < 0 || pane >= nPanes_) return "no such row or pane";
+    selectRows({i});
+    list_->setCurrentCell(i, kColName, QItemSelectionModel::NoUpdate);
+    QMimeData md;
+    md.setData(kRowsMime, QByteArray("rows"));
+    const QPointF at = paneBox_[pane]->mapTo(this, paneBox_[pane]->rect().center());
+    QDropEvent ev(at, Qt::MoveAction | Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+    dropEvent(&ev);
+    return QString("%1 | accepted %2").arg(testList()).arg(ev.isAccepted() ? 1 : 0);
+}
+
+// an arrow key (or Enter) pressed in the list, delivered as Qt delivers it; what the panes show once it has acted
+QString CompareWindow::testArrow(int key) {
+    QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier), release(QEvent::KeyRelease, key, Qt::NoModifier);
+    QCoreApplication::sendEvent(list_, &press);
+    QCoreApplication::sendEvent(list_, &release);
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);   // (the queued call that shows the row)
+    QStringList panes;
+    for (int p = 0; p < nPanes_; ++p) panes << (sel_[p] >= 0 && sel_[p] < entries_.size() ? entries_[sel_[p]].name : QString("-"));
+    return QString("current row %1 | panes: %2").arg(list_->currentRow() >= 0 && list_->currentRow() < entries_.size() ? entries_[list_->currentRow()].name : QString("-"), panes.join(" / "));
+}
+
+QString CompareWindow::testColumns() const {
+    QStringList heads, rows;
+    const QHeaderView* h = list_->horizontalHeader();
+    for (int v = 0; v < h->count(); ++v)
+        if (const int c = h->logicalIndex(v); !list_->isColumnHidden(c)) heads << list_->horizontalHeaderItem(c)->text();
+    for (int i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].owner) continue;
+        rows << QString("%1 [%2] %3").arg(entries_[i].name, list_->item(i, kColPane) ? list_->item(i, kColPane)->text() : QString("?"), list_->item(i, kColSize) ? list_->item(i, kColSize)->text() : QString("?"));
+    }
+    return QString("%1 | %2 | kept: %3").arg(heads.join(", "), rows.join("; ")).arg(appSettings().value("compare/files").toStringList().size());
+}
+
+QString CompareWindow::testSort(int column, bool descending) {
+    list_->horizontalHeader()->setSortIndicator(column, descending ? Qt::DescendingOrder : Qt::AscendingOrder);   // -> sortEntries, as a click on the heading
+    return testList();
+}
+
+QString CompareWindow::testTick(const QString& name, bool on) {
+    const int i = indexOf(name);
+    if (i >= 0 && list_->item(i, 3)) list_->item(i, 3)->setCheckState(on ? Qt::Checked : Qt::Unchecked);   // -> itemChanged, as a click on the box
+    QStringList ticked;
+    for (const Entry& e : entries_) if (e.pick) ticked << e.name;
+    return QString("ticked: %1 | %2").arg(ticked.join(", "), compositeBtn_->text());
 }
 
 void CompareWindow::closeForNewStack() {
@@ -2644,6 +3297,7 @@ void CompareWindow::closeForNewStack() {
     setDepth(nullptr, depthStyle_);
     setRender(nullptr, space_);
     dropRenderEntries();
+    dismissed_.clear();
     hide();
 }
 
@@ -3376,7 +4030,7 @@ void CompareWindow::compositeDone(std::shared_ptr<JobResultData> data) {
         }
         QImage d = toQImage(R.images[k].data(), R.w, R.h);
         if (cs.isValid()) { d.setColorSpace(cs); d.convertToColorSpace(QColorSpace::SRgb); }   // as the outputs are shown
-        addImage(nm, d.convertToFormat(QImage::Format_RGB32), "composite of " + job->sources, file);
+        addMemoryImage(nm, d.convertToFormat(QImage::Format_RGB32), "composite of " + job->sources, file, false);
         if (const int at = indexOf(nm); at >= 0) entries_[at].fovMm = job->fovMm;
         made << nm;
     }
@@ -3546,6 +4200,18 @@ static QString rowStyle(const QColor& c, bool active) {
     const QString rgb = QString("%1, %2, %3").arg(c.red()).arg(c.green()).arg(c.blue());
     QString s = QStringLiteral(
         "QToolBar { background: rgba(RGB, BG); border: 0; border-left: 4px solid rgba(RGB, EDGE); LINES }"
+        // every button answers the pointer with the row's colour
+        " QToolButton { padding: 3px 7px; border: 1px solid transparent; border-radius: 3px; }"
+        " QToolButton:hover { background: rgba(RGB, 55); border-color: rgba(RGB, 170); }"
+        " QToolButton:pressed { background: rgba(RGB, 120); }"
+        " QToolBarExtension { padding: 0; }"
+        // what fills the list: "lead" outlined and a size above the rest (Add image(s)), "outline" the ones beside it
+        " QToolButton#lead { border: 1px solid rgb(RGB); border-radius: 5px; padding: 5px 16px; margin: 3px 3px 3px 4px; font-size: 10pt; }"
+        " QToolButton#lead:hover { background: rgb(RGB); color: white; }"
+        " QToolButton#lead:pressed { background: rgba(RGB, 150); color: white; }"
+        " QToolButton#outline { border: 1px solid rgba(RGB, 150); border-radius: 4px; padding: 4px 12px; margin: 3px 3px; }"
+        " QToolButton#outline:hover { background: rgba(RGB, 70); border-color: rgb(RGB); }"
+        " QToolButton#outline:pressed { background: rgba(RGB, 140); }"
         " QToolButton:checked { background: rgb(RGB); color: white; border: 1px solid rgba(255, 255, 255, 110); border-radius: 3px; }"
         " QToolButton:checked:disabled { background: rgba(RGB, 45); color: rgba(128, 128, 128, 220); border: 1px solid rgba(128, 128, 128, 90); }"
         " QToolButton#primary { background: rgba(RGB, 215); color: white; font-weight: bold; border: 1px solid rgba(255, 255, 255, 90);"
@@ -3875,10 +4541,27 @@ QString CompareWindow::testClone(QPointF from, QPointF a, QPointF b, bool matchT
 // ----------------------------------------------------------------------------- drops
 
 void CompareWindow::dragEnterEvent(QDragEnterEvent* e) {
-    if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+    if (e->mimeData()->hasUrls() || e->mimeData()->hasFormat(kRowsMime)) e->acceptProposedAction();
 }
 
 void CompareWindow::dropEvent(QDropEvent* e) {
+    if (e->mimeData()->hasFormat(kRowsMime)) {
+        // a row of the list dropped onto a pane: its image is shown there (the left pane: as a double-click picks it)
+        const QPoint at = e->position().toPoint();
+        const QList<int> rows = selectedRows();
+        const int cur = list_->currentRow();
+        const int row = rows.contains(cur) ? cur : rows.isEmpty() ? -1 : rows.first();
+        for (int p = 0; p < nPanes_ && row >= 0; ++p) {
+            if (!paneBox_[p]->isVisible() || !QRect(paneBox_[p]->mapTo(this, QPoint(0, 0)), paneBox_[p]->size()).contains(at)) continue;
+            e->setDropAction(Qt::CopyAction);
+            e->accept();
+            clickRow_ = clickPrev_ = -1;
+            if (p == 0) pickLeft(row); else showIn(p, row);
+            return;
+        }
+        e->ignore();
+        return;
+    }
     for (const QUrl& u : e->mimeData()->urls()) {
         QString p = u.toLocalFile();
         QFileInfo fi(p);

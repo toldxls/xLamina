@@ -2,6 +2,16 @@
 
 The newest version first. In the program: Help > What's new.
 
+## Next version
+
+- **Compare window, the list:** Ctrl + click and Shift + click select several images. **Remove** (or Delete) takes them out of the list, **Clear** empties it. A click on a column's heading sorts.
+- **Compare window, the list, more:** the arrow keys show the row they move to. A **Pane** column says which pane shows each image (L, R, 3, 4), a **Size** column its size in pixels; Change is there only with a sweep. Drag rows into another order, or onto a pane to show the image there. The files added are in the list again next time.
+- **Compare window, the buttons:** **Add image(s)…** comes first, outlined; Add frames and Open sweep follow it.
+- **Refine:** More detail now changes what a region looks like. Each small feature gets its own frame and the fade between frames is shorter; Low, Medium and High go from a little crisper to the crispest. Before, a refined region differed from the render in under 2 % of its pixels.
+- **Geometry report:** short by default: size and crop, µm/px and field of view, scale spread, the frames flagged, time and folder. **Details** shows the rest.
+- **Fixed:** a render in the window failed on a card with little free memory where the same stack rendered from the command line. It now needs less memory there, and renders in strips when the card is still short.
+- **Fixed:** an image removed from the compare list while a file was being read could put that file's picture in another row.
+
 ## 1.3.1 (5 December 2026)
 
 - **Field of view** is set to two decimals again.
