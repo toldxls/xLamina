@@ -642,7 +642,7 @@ li.aside { list-style:none; color:var(--dim); }
 <p>Four settings of B. Change one at a time and judge at 1:1; a <a href="#sweep">sweep</a> does this for you. <b>Defaults</b> restores them all.</p>
 <table>
   <tr><th>Setting</th><th>Default</th><th>Larger</th><th>Smaller</th></tr>
-  <tr><td>Depth resolution</td><td>1/4 of the sensor</td><td>1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals. More time and graphics memory (about 6 GB for 200 full frames). Full is for small stacks only.</td><td>1/4: broad faint detail is kept best. Fastest.</td></tr>
+  <tr><td>Depth resolution</td><td>1/4 of the sensor</td><td>1/2: cleaner gaps and edges around stacked crystals; fine texture can come out a little softer. More time and graphics memory (about 6 GB for 200 full frames). Full is for small stacks only.</td><td>1/4: fastest.</td></tr>
   <tr><td>Fine focus range</td><td>12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals to what is behind.</td><td>Fewer arcs, a wider band. 0 = no fine focus. auto = a fifth of the stack (12 to 60).</td></tr>
   <tr><td>Fine focus window</td><td>9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td>Edge fade</td><td>5 px</td><td>Softer transitions where neighbouring pixels come from different frames.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>
@@ -840,7 +840,7 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><b>Smoothing (C)</b><br>default 2</td><td>C is cleaner in flat areas; its weakest real detail goes with the grain. At 3, C is Cn.</td><td>More fine detail, more grain. 0 = none.</td></tr>
   <tr><td><b>Radius (C)</b><br>default 32 px</td><td>Fewer outlines beside strong edges (set it near the distance from the edge to the outline). A small feature close to a stronger edge at another depth is lost.</td><td>Such features are kept; more outlines. 0 = each point chooses alone.</td></tr>
   <tr><td><b>Radius (B)</b><br>default 0 = off</td><td>A strong edge takes more of what is beside it in B's depth; small features near it lose their depth.</td><td>The reverse.</td></tr>
-  <tr><td><b>Depth resolution</b><br>default 1/4</td><td>1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals. More time and graphics memory. Full only for small stacks.</td><td>1/4: broad faint detail is kept best. Fastest.</td></tr>
+  <tr><td><b>Depth resolution</b><br>default 1/4</td><td>1/2: cleaner gaps and edges around stacked crystals; fine texture can come out a little softer. More time and graphics memory. Full only for small stacks.</td><td>1/4: fastest.</td></tr>
   <tr><td><b>Fine focus range</b><br>default 12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals.</td><td>Fewer arcs, a wider band.</td></tr>
   <tr><td><b>Fine focus window</b><br>default 9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td><b>Edge fade</b><br>default 5 px</td><td>Softer transitions between frames in B.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>

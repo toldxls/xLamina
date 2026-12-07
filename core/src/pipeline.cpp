@@ -659,6 +659,7 @@ static VolumeParams volume_params(const Pass1Options& po, const Grid& g) {
     vp.agg_r = (int)std::nearbyint(po.vol_agg_px * po.depth_fraction);
     if (po.vol_agg_px * po.depth_fraction < 1.0) vp.agg_r = 0;
     vp.two_scale = po.depth_two_scale;
+    vp.fine_noise = (float)po.depth_fine_noise;
     return vp;
 }
 
@@ -1524,6 +1525,7 @@ static bool parse_stack_option_raw(const std::string& a, const std::string& v, S
     else if (a == "--depth-fm-px") so.po.depth_fm_px = atof(v.c_str());
     else if (a == "--vol-agg-px") so.po.vol_agg_px = atof(v.c_str());
     else if (a == "--depth-two-scale") so.po.depth_two_scale = atoi(v.c_str()) != 0;
+    else if (a == "--depth-fine-noise") so.po.depth_fine_noise = atof(v.c_str());
     else if (a == "--outputs") {
         so.outputs.clear();
         size_t i = 0;

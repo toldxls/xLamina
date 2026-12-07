@@ -125,6 +125,7 @@ struct Pass1Options {
     // depth map on a group of grains), and that band of background, taken from the crystal's frame, is the halo
     double depth_fraction = 0.25, depth_fm_px = 6.0, vol_agg_px = 0.0;
     bool depth_two_scale = false;                 // VolumeParams::two_scale
+    double depth_fine_noise = -2.5;               // VolumeParams::fine_noise; it acts only with depth_two_scale
     // defocused background (FINDINGS 34): in flat regions of the guide (no texture within flat_reach_px) every
     // focus slice is box-blurred over flat_blur_px, and in the depth stage pixels without sharp detail within reach
     // take the nearest sharp detail's frame in a band about flat_blur_px wide, the quieter end of the stack beyond

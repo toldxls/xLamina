@@ -925,11 +925,11 @@ void MainWindow::buildUi() {
     depthRes_->addItem("Full (small stacks only)", 1.0);
     depthRes_->setCurrentIndex(0);
     // (1/2 measures the focus at two scales, StackOptions::po.depth_two_scale: with one scale it lost broad faint
-    // detail on every stack it was compared on)
+    // detail on every stack it was compared on. The finer of the two has each frame's noise taken off)
     depthRes_->setToolTip("Resolution of B's depth map.\n"
-                          "1/4 (default): broad faint detail is kept best. Fastest.\n"
-                          "1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals.\n"
-                          "About 6 GB of GPU memory for 200 full frames.\n"
+                          "1/4 (default): fastest.\n"
+                          "1/2: cleaner gaps and edges around stacked crystals; fine texture can come out a little softer.\n"
+                          "More time, and about 6 GB of GPU memory for 200 full frames.\n"
                           "Full: small stacks only (about 25 GB for 200 frames).");
     al->addRow("Depth resolution", depthRes_);
     depthFmPx_ = fixed(dspin(1, 30, 1, 6, 0, " px", "Window of the normalised Laplacian in the depth volume, in depth-volume pixels. Default 6;\n"

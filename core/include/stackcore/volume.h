@@ -27,6 +27,13 @@ struct VolumeParams {
     // two taken. Detail of one scale beside strong detail is missed at the other scale, and its place goes to the
     // strong detail's frame: fine needles behind a group of grains at 1/4 of the sensor, broad striations at 1/2.
     bool two_scale = false;
+    // two_scale only: the energy that noise alone gives the finer measure (the grid's own), per unit of local
+    // brightness, taken off it before it is normalised (0 = not). Normalised by the brightness squared, noise counts
+    // for more in a dark frame than in a bright one: in a smooth place the finer measure peaked in the darkest frames
+    // of the stack, far from the surface, and B drew a dark soft patch there. Below 0 it is measured in each frame:
+    // -F = F x the lower quartile of energy / brightness over the frame (most of any one frame is out of focus, and
+    // smooth at this scale). The noise differs severalfold from stack to stack
+    float fine_noise = 0.f;
 };
 
 // Per-slot temporaries for one frame's slice (built on the current device).

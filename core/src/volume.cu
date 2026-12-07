@@ -15,13 +15,34 @@ namespace {
 
 inline unsigned blocks1(size_t n) { return (unsigned)((n + 255) / 256); }
 
-// fm / (m^2 + floor^2)
-__global__ void k_normalise(const float* __restrict__ fm, const float* __restrict__ m, float* __restrict__ out, size_t n, float floor2) {
+// max(fm - noise m, 0) / (m^2 + floor^2)
+__global__ void k_normalise(const float* __restrict__ fm, const float* __restrict__ m, float* __restrict__ out, size_t n, float floor2,
+                            float noise = 0.f) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float mm = m[i];
-        out[i] = fm[i] / (mm * mm + floor2);
+        out[i] = fmaxf(fm[i] - noise * mm, 0.f) / (mm * mm + floor2);
     }
+}
+
+// out[j] = fm / max(m, 0.001) at every 4th px of every 4th row
+__global__ void k_ratio_sub4(const float* __restrict__ fm, const float* __restrict__ m, float* __restrict__ out, int w, int w4, int h4) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w4 || y >= h4) return;
+    size_t i = (size_t)(4 * y) * w + 4 * x;
+    out[(size_t)y * w4 + x] = fm[i] / fmaxf(m[i], 1e-3f);
+}
+
+// the energy noise alone gives a focus measure, per unit of brightness: p.fine_noise, or measured in this frame.
+// d_tmp: n floats of scratch
+static float fine_noise_of(const VolumeParams& p, const float* d_e, const float* d_m, float* d_tmp, int w, int h, cudaStream_t s) {
+    if (p.fine_noise >= 0.f) return p.fine_noise;
+    int w4 = w / 4, h4 = h / 4;
+    if (w4 < 8 || h4 < 8) return 0.f;
+    size_t m = (size_t)w4 * h4;
+    dim3 blk(16, 16), grd((w4 + 15) / 16, (h4 + 15) / 16);
+    k_ratio_sub4<<<grd, blk, 0, s>>>(d_e, d_m, d_tmp, w, w4, h4);
+    return -p.fine_noise * percentile(d_tmp, d_tmp + m, m, 25.0, s);
 }
 
 // a = max(a, b)
@@ -104,7 +125,8 @@ void volume_slice(const float* d_img_out, const VolumeParams& p, VolumeScratch& 
     laplacian3_sq(sc.t2, sc.t1, sc.dw, sc.dh, s);
     gaussian_blur(sc.t1, sc.t3, sc.t2, sc.dw, sc.dh, sc.g_fm, s);
     gaussian_blur(sc.y, sc.t1, sc.t2, sc.dw, sc.dh, sc.g_norm, s);
-    k_normalise<<<blocks1(n), 256, 0, s>>>(sc.t3, sc.t1, sc.t2, n, 0.02f * 0.02f);
+    k_normalise<<<blocks1(n), 256, 0, s>>>(sc.t3, sc.t1, sc.t2, n, 0.02f * 0.02f,
+                                           sc.dw2 ? fine_noise_of(p, sc.t3, sc.t1, sc.t2, sc.dw, sc.dh, s) : 0.f);
     if (sc.dw2) {   // the same measure on the half grid, brought up to this one; the larger of the two
         size_t m = (size_t)sc.dw2 * sc.dh2;
         sc.rz2.run(d_img_out, sc.img2, 3, s);

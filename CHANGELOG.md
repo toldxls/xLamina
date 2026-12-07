@@ -2,6 +2,11 @@
 
 The newest version first. In the program: Help > What's new.
 
+## 1.4.1 (7 December 2026)
+
+- **Depth resolution 1/2:** the dark soft patches inside smooth crystals are gone. Sensor noise, strongest in the darkest frames, was taken for fine detail there; each frame's noise is now measured and left out.
+- B at the default 1/4, and C, render as in 1.4.0.
+
 ## 1.4.0 (7 December 2026)
 
 - **B, background beside bright crystals:** plain background on the dark side of a bright edge comes from a frame that edge's blur has not reached, so the pale band beside crystals is narrower. Advanced > **Keep edge glow off the background**, checked by default.
