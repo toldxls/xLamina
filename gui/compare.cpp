@@ -2352,12 +2352,15 @@ std::vector<std::pair<std::string, std::string>> detailOptions(int strength, con
     strength = std::clamp(strength, 0, 2);
     // What gives a region more detail, measured (12/06, a 64-frame stack, three regions): the fine focus read through
     // a smaller window, so that each small feature gets its own frame, and a shorter fade between the frames'
-    // areas. 5 to 10 % more fine detail on crystals and needles, 10 to 25 % of a region's pixels changed. The wider
+    // areas. 3 to 8 % more fine detail on crystals and needles, 10 to 25 % of a region's pixels changed. The wider
     // range used here before changed under 1 % of them at any strength. Over a whole image the small window costs
     // detail elsewhere and hardens the halo's edge, which is why it is a region's setting and not the render's.
-    static const double kWindow[3] = {0.5, 0.28, 0.17}, kFade[3] = {2, 1, 1};
+    // The window is not taken under 2.5 px: at 1.5 the fine focus picked frames far from the surface's own and put
+    // brown marks on a clean white facet that no frame near its focus shows (checked against the lined-up frames).
+    // At 2.5 that facet is clean. What a strength adds is not all in one frame even so: more of each block is a mix.
+    static const double kWindow[3] = {0.6, 0.4, 0.28}, kFade[3] = {2, 1.5, 1};
     std::vector<std::pair<std::string, std::string>> o = {
-        {"--refine-fm-px", num(std::max(1.0, so.refine_fm_px * kWindow[strength]))},
+        {"--refine-fm-px", num(std::min(so.refine_fm_px, std::max(2.5, so.refine_fm_px * kWindow[strength])))},
         {"--b-fade", num(std::min(so.b_fade, kFade[strength]))}};
     if (so.po.depth_fraction >= 0.4) {   // and the render's own confidence ramp, lowered
         const stackcore::DepthParams dflt;

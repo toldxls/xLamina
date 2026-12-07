@@ -2,16 +2,15 @@
 
 The newest version first. In the program: Help > What's new.
 
-## Next version
+## 1.4.0 (7 December 2026)
 
-- **Frame list:** **Sort** and **Remove** are above the list. Ctrl + click and Shift + click select several rows; Delete takes them out of the list, and so do Remove's entries for the unticked frames and the greyed files. The files stay on disk. **Ctrl + Z** undoes the last change to the list (a row dragged, a sort, rows removed, ticks); Ctrl + Y does it again.
-- **B, background beside bright crystals:** plain background on the dark side of a bright edge is taken from a frame that edge's blur has not reached, so the pale band beside crystals is narrower. Advanced > **Keep edge glow off the background**, checked by default.
-- **Depth resolution 1/2** measures the focus at two sizes of detail. Fewer dark soft patches inside broad crystals than before. 1/4 stays the default.
-- **Compare window, the list:** Ctrl + click and Shift + click select several images. **Remove** (or Delete) takes them out of the list, **Clear** empties it. A click on a column's heading sorts.
-- **Compare window, the list, more:** the arrow keys show the row they move to. A **Pane** column says which pane shows each image (L, R, 3, 4), a **Size** column its size in pixels; Change is there only with a sweep. Drag rows into another order, or onto a pane to show the image there. The files added are in the list again next time.
-- **Compare window, the buttons:** **Add image(s)…** comes first, outlined; Add frames and Open sweep follow it.
-- **Refine:** More detail now changes what a region looks like. Each small feature gets its own frame and the fade between frames is shorter; Low, Medium and High go from a little crisper to the crispest. Before, a refined region differed from the render in under 2 % of its pixels.
-- **Geometry report:** short by default: size and crop, µm/px and field of view, scale spread, the frames flagged, time and folder. **Details** shows the rest.
+- **B, background beside bright crystals:** plain background on the dark side of a bright edge comes from a frame that edge's blur has not reached, so the pale band beside crystals is narrower. Advanced > **Keep edge glow off the background**, checked by default.
+- **Frame list:** **Sort** and **Remove** are above the list. Ctrl + click and Shift + click select several rows; Delete takes them out of the list, and the files stay on disk. **Ctrl + Z** undoes the last change to the list (a row dragged, a sort, rows removed, ticks); Ctrl + Y does it again.
+- **Compare window, the list:** Ctrl + click and Shift + click select several images; **Remove** (or Delete) takes them out, **Clear** empties the list. A click on a column's heading sorts. The arrow keys show the row they move to. Drag rows into another order, or onto a pane. **Pane** and **Size** columns. The files added are in the list again next time.
+- **Compare window, the buttons:** **Add image(s)…** comes first, outlined.
+- **Refine:** More detail now changes what a region looks like. Each small feature gets its own frame and the fade between frames is shorter; Low, Medium and High go from a little crisper to the crispest.
+- **Geometry report:** short by default. **Details** shows the rest.
+- **Depth resolution 1/2** measures the focus at two sizes of detail: fewer dark soft patches inside broad crystals. 1/4 stays the default.
 - **Fixed:** a render in the window failed on a card with little free memory where the same stack rendered from the command line. It now needs less memory there, and renders in strips when the card is still short.
 - **Fixed:** an image removed from the compare list while a file was being read could put that file's picture in another row.
 
