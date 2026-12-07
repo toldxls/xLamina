@@ -1475,6 +1475,10 @@ static bool parse_stack_option_raw(const std::string& a, const std::string& v, S
     else if (a == "--b-fade") so.b_fade = atof(v.c_str());
     else if (a == "--b-wide") so.b_wide = atof(v.c_str());
     else if (a == "--b-steps") so.b_steps = atoi(v.c_str()) != 0;
+    else if (a == "--glow-guard") so.glow_guard = atoi(v.c_str()) != 0;
+    else if (a == "--glow-src") so.glow_src = atof(v.c_str());
+    else if (a == "--glow-eps") so.glow_eps = atof(v.c_str());
+    else if (a == "--glow-weak") so.glow_weak = atof(v.c_str());
     else if (a == "--smoothing") so.c_smoothing = atof(v.c_str());
     else if (a == "--soft-cutoff") so.soft_cutoff = atof(v.c_str());
     else if (a == "--c-radius") so.po.c_radius_px = atof(v.c_str());
@@ -2270,7 +2274,7 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
             }
         }
         R = depth_from_volume(d_V, P.lum_all.data(), d_guide, d_ga, P.vp.dw, P.vp.dh, K, ow, oh, dp, s);
-        if (release_volume) P.lum_all.release_async();
+        if (release_volume && !(so.glow_guard && so.b_steps)) P.lum_all.release_async();   // (the glow guard reads it after the fine focus)
         // d_V and d_ga are freed here by dfree going out of scope
     }
     if (!R.end_claim.empty()) logf("depth: %.1f %% of the grid takes its end frame (surroundings nearest to focus at an end of the stack)\n", 100 * R.end_claim_share);
@@ -2373,6 +2377,19 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
         for (int d : P.devs) rst[d].free();   // leaves the last device selected
         tidy.done = true;
         CK(cudaSetDevice(prim));
+    }
+    if (so.glow_guard && so.b_steps) {
+        if (P.lum_all.size() == nd * (size_t)K) {
+            auto tg = std::chrono::steady_clock::now();
+            GlowParams gp;
+            if (so.glow_src > 0) gp.t_src = (float)so.glow_src;
+            if (so.glow_weak > 0) gp.weak = (float)so.glow_weak;
+            if (so.glow_eps > 0) { gp.eps_rel = (float)so.glow_eps; gp.eps_abs = (float)(so.glow_eps * 0.13); }
+            const double moved = glow_guard(R.depth_s, d_guide, ow, oh, P.g.scale, P.lum_all.data(), P.vp.dw, P.vp.dh, K, gp, s);
+            logf("glow guard: %.1f %% of the pixels moved to a frame clear of a neighbouring edge's blur; %.2f s\n", 100 * moved, since(tg));
+        } else
+            logf("glow guard: the brightness volume is not there; skipped\n");
+        if (release_volume) P.lum_all.release_async();
     }
     std::vector<float> Ds = smooth_depth(R.depth_s, d_guide, ow, oh, P.g.scale, K, s);
     logf("refine: %.2f s\n", since(t2));

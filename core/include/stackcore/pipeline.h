@@ -277,6 +277,11 @@ struct StackOptions {
     // and drew a band there.
     bool b_steps = true;
     double b_fade = 5.0, b_wide = 24.0;
+    // the glow guard (compose.h glow_guard): featureless pixels beside a strong edge take no frame in which that
+    // edge's blur lies on them. glow_src: the gradient that makes an edge a source (luma per
+    // sensor px); glow_eps: how far the smoothed brightness may drift from its value in the source's frame (share)
+    bool glow_guard = true;
+    double glow_src = 0.015, glow_eps = 0.06, glow_weak = 0.012;   // glow_weak: the gradient, as a share of the local brightness per sensor px, under which a pixel has no detail of its own
     double c_smoothing = 0.0;          // C's smoothing (FinalParams::c_smoothing); 0 = the raw selection
     double soft_cutoff = 0.9;          // the soft-frame flag's cutoff (frame_sharpness): a frame under this share of its neighbours' focus energy
     // FINDINGS 51: apply the alignment's per-frame row corrections in every warp (run_job copies them into po):

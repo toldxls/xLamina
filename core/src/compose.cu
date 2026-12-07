@@ -11,6 +11,8 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <climits>
+#include <thread>
 
 #include "stackcore/depth.h"
 #include "stackcore/fold.h"
@@ -703,6 +705,221 @@ std::vector<float> compose_steps(const ComposeState& c, const std::vector<float>
     g07.free(); gfs.free(); gc.free(); gm.free();
     for (void* p : {(void*)y1, (void*)t1, (void*)t2, (void*)t3, (void*)t4, (void*)d_conf, (void*)out}) cudaFree(p);
     return h;
+}
+
+// ----------------------------------------------------------------------------- glow guard
+
+namespace {
+
+// out = a / max(b, floor)
+__global__ void k_ratio_floor(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, size_t n, float floor_) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] / fmaxf(b[i], floor_);
+}
+// Sobel gradient magnitude / 8 (luma per px), replicate border, times gain
+__global__ void k_grad_mag(const float* __restrict__ in, float* __restrict__ out, int w, int h, float gain) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const int xl = max(x - 1, 0), xr = min(x + 1, w - 1), yu = max(y - 1, 0), yd = min(y + 1, h - 1);
+    const float a = in[(size_t)yu * w + xl], b = in[(size_t)yu * w + x], c = in[(size_t)yu * w + xr];
+    const float d = in[(size_t)y * w + xl], f = in[(size_t)y * w + xr];
+    const float g = in[(size_t)yd * w + xl], hh = in[(size_t)yd * w + x], i = in[(size_t)yd * w + xr];
+    const float gx = (c + 2.f * f + i) - (a + 2.f * d + g), gy = (g + 2.f * hh + i) - (a + 2.f * b + c);
+    out[(size_t)y * w + x] = gain * 0.125f * sqrtf(gx * gx + gy * gy);
+}
+// per cell of the dw x dh grid (pixel x belongs to cell x * dw / ow): the strongest gradient and the depth there, and
+// the lowest and highest frame among its weak pixels (1e9 / -1e9 when it has none)
+__global__ void k_glow_pool(const float* __restrict__ S, const float* __restrict__ Wk, const float* __restrict__ D, int ow, int oh, int dw, int dh, float t_weak, float last,
+                            float* __restrict__ smax, float* __restrict__ dmax, float* __restrict__ wmin, float* __restrict__ wmax) {
+    int cx = blockIdx.x * blockDim.x + threadIdx.x, cy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (cx >= dw || cy >= dh) return;
+    const int x0 = (int)(((long long)cx * ow + dw - 1) / dw), x1 = min(ow, (int)(((long long)(cx + 1) * ow + dw - 1) / dw));
+    const int y0 = (int)(((long long)cy * oh + dh - 1) / dh), y1 = min(oh, (int)(((long long)(cy + 1) * oh + dh - 1) / dh));
+    float sm = -1.f, dm = 0.f, lo = 1e9f, hi = -1e9f;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const size_t i = (size_t)y * ow + x;
+            const float sv = S[i], dv = nearbyintf(fminf(fmaxf(D[i], 0.f), last));
+            if (sv > sm) { sm = sv; dm = dv; }
+            if (Wk[i] < t_weak) { lo = fminf(lo, dv); hi = fmaxf(hi, dv); }
+        }
+    const size_t c = (size_t)cy * dw + cx;
+    smax[c] = sm; dmax[c] = dm; wmin[c] = lo; wmax[c] = hi;
+}
+// a weak pixel keeps to its cell's open frames
+__global__ void k_glow_apply(const float* __restrict__ S, float* __restrict__ D, int ow, int oh, int dw, int dh, float t_weak,
+                             const float* __restrict__ lo, const float* __restrict__ hi) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= ow || y >= oh) return;
+    const size_t i = (size_t)y * ow + x;
+    if (!(S[i] < t_weak)) return;
+    const int cx = min(dw - 1, (int)(((long long)x * dw) / ow)), cy = min(dh - 1, (int)(((long long)y * dh) / oh));
+    const size_t c = (size_t)cy * dw + cx;
+    D[i] = fminf(fmaxf(D[i], lo[c]), hi[c]);
+}
+// out = weak ? med : D (the moved pixels lose their single-pixel frames; the others keep theirs to the digit)
+__global__ void k_glow_take(const float* __restrict__ S, const float* __restrict__ D, const float* __restrict__ med, float* __restrict__ out, size_t n,
+                            float t_weak) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = S[i] < t_weak ? med[i] : D[i];
+}
+
+inline float half_to_float(uint16_t v) {
+    const uint32_t sgn = (uint32_t)(v & 0x8000u) << 16, e = (v >> 10) & 0x1fu, m = v & 0x3ffu;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = sgn;
+        else {   // subnormal
+            int sh = 0;
+            uint32_t mm = m;
+            while (!(mm & 0x400u)) { mm <<= 1; ++sh; }
+            u = sgn | ((uint32_t)(113 - sh) << 23) | ((mm & 0x3ffu) << 13);
+        }
+    } else if (e == 31) u = sgn | 0x7f800000u | (m << 13);
+    else u = sgn | ((e + 112) << 23) | (m << 13);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// for every cell of a w x h grid the index of the nearest cell that is a source (-1: there is none); exact, by the
+// lower envelope of parabolas along the rows over the nearest source in each column
+void nearest_source(const std::vector<uint8_t>& src, int w, int h, std::vector<int32_t>& nsrc) {
+    const int INF = 1 << 28;
+    std::vector<int32_t> col((size_t)w * h);   // the row of the nearest source in the same column, or -INF
+    for (int x = 0; x < w; ++x) {
+        int last = -INF;
+        for (int y = 0; y < h; ++y) { if (src[(size_t)y * w + x]) last = y; col[(size_t)y * w + x] = last; }
+        last = INF;
+        for (int y = h - 1; y >= 0; --y) {
+            if (src[(size_t)y * w + x]) last = y;
+            int32_t& c = col[(size_t)y * w + x];
+            if (c == -INF || (last != INF && last - y < y - c)) c = last == INF ? -INF : last;
+        }
+    }
+    nsrc.assign((size_t)w * h, -1);
+    std::vector<int> v(w);
+    std::vector<double> z(w + 1), f(w);
+    for (int y = 0; y < h; ++y) {
+        const int32_t* c = col.data() + (size_t)y * w;
+        int k = -1;
+        for (int x = 0; x < w; ++x) {
+            if (c[x] == -INF) continue;
+            const double dy = (double)(y - c[x]);
+            f[x] = dy * dy;
+            double sx = 0;
+            while (k >= 0) {
+                const int p = v[k];
+                sx = ((f[x] + (double)x * x) - (f[p] + (double)p * p)) / (2.0 * (x - p));
+                if (sx <= z[k]) --k; else break;
+            }
+            if (k < 0) { k = 0; v[0] = x; z[0] = -1e30; z[1] = 1e30; }
+            else { ++k; v[k] = x; z[k] = sx; z[k + 1] = 1e30; }
+        }
+        if (k < 0) continue;   // no source in any column
+        int j = 0;
+        for (int x = 0; x < w; ++x) {
+            while (z[j + 1] < x) ++j;
+            nsrc[(size_t)y * w + x] = c[v[j]] * w + v[j];
+        }
+    }
+}
+
+}  // namespace
+
+double glow_guard(std::vector<float>& depth_s, const float* d_guide, int ow, int oh, double scale, const uint16_t* h_lum,
+                  int dw, int dh, int K, const GlowParams& p, cudaStream_t s) {
+    const size_t n = (size_t)ow * oh, nd = (size_t)dw * dh;
+    if (K < 3 || !h_lum || depth_s.size() != n) return 0.0;
+    float *d_D = upload(depth_s), *d_S = dalloc<float>(n), *d_W = dalloc<float>(n), *d_t1 = dalloc<float>(n), *d_t2 = dalloc<float>(n);
+    float *d_c[4];
+    for (auto& q : d_c) q = dalloc<float>(nd);
+    struct Free { std::vector<void*> v; ~Free() { for (void* q : v) cudaFree(q); } } fr{{d_D, d_S, d_W, d_t1, d_t2, d_c[0], d_c[1], d_c[2], d_c[3]}};
+    const dim3 blk(32, 8), go((ow + 31) / 32, (oh + 7) / 8), gd((dw + 31) / 32, (dh + 7) / 8);
+    DevGaussian g;
+    g.build(std::max(0.8, 2.0 * scale));
+    gaussian_blur(d_guide, d_t1, d_t2, ow, oh, g, s);
+    k_grad_mag<<<go, blk, 0, s>>>(d_t1, d_S, ow, oh, (float)scale);   // per sensor px
+    // what counts as no detail is relative to the brightness around the pixel (the guide over 12 sensor px): the faint
+    // texture of a dark surface is detail, the same gradient on a bright background is not
+    DevGaussian gl;
+    gl.build(std::max(1.0, 12.0 * scale));
+    gaussian_blur(d_guide, d_t1, d_t2, ow, oh, gl, s);
+    k_ratio_floor<<<blocks1(n), 256, 0, s>>>(d_S, d_t1, d_W, n, 0.02f);
+    const float t_weak = p.weak, last = (float)(K - 1);
+    k_glow_pool<<<gd, blk, 0, s>>>(d_S, d_W, d_D, ow, oh, dw, dh, t_weak, last, d_c[0], d_c[1], d_c[2], d_c[3]);
+    CK(cudaStreamSynchronize(s));
+    g.free(); gl.free();
+    const std::vector<float> smax = dl(d_c[0], nd), dmax = dl(d_c[1], nd), wmin = dl(d_c[2], nd), wmax = dl(d_c[3], nd);
+
+    // the nearest source per cell, for each tier of strength
+    const int tiers = std::min(std::max(p.tiers, 1), 4);
+    std::vector<std::vector<int32_t>> nsrc(tiers);
+    {
+        std::vector<uint8_t> src(nd);
+        for (int t = 0; t < tiers; ++t) {
+            const float T = p.t_src * (float)(1 << t);
+            for (size_t i = 0; i < nd; ++i) src[i] = smax[i] >= T;
+            nearest_source(src, dw, dh, nsrc[t]);
+        }
+    }
+    std::vector<float> lo(nd, -1e9f), hi(nd, 1e9f);
+    auto lum = [&](int k, size_t i) { return half_to_float(h_lum[(size_t)k * nd + i]); };
+    auto rows = [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = 0; x < dw; ++x) {
+                const size_t i = (size_t)y * dw + x;
+                if (wmin[i] > wmax[i] || smax[i] >= p.t_src || nsrc[0][i] < 0) continue;   // no weak pixel, a source itself, or no source at all
+                int ds = (int)dmax[nsrc[0][i]];
+                int32_t from = nsrc[0][i];
+                float ref = lum(ds, i);
+                // on the bright side of the nearest edge: a bright surface inside its own outline, whatever lies beyond it
+                if (!(ref < lum(ds, (size_t)from) - std::max(p.eps_abs, p.eps_rel * ref))) continue;
+                for (int t = 1; t < tiers; ++t) {
+                    if (nsrc[t][i] < 0) break;
+                    const int d2 = (int)dmax[nsrc[t][i]];
+                    const float r2 = lum(d2, i);
+                    if (r2 < ref - std::max(p.eps_abs, p.eps_rel * ref)) { ref = r2; ds = d2; from = nsrc[t][i]; }
+                }
+                const float eps = std::max(p.eps_abs, p.eps_rel * ref);
+                // only on the dark side of the edge: its blur carries light onto that side, and takes light from the other.
+                // The smoothed brightness at the edge itself is the level between its two sides. (The bright face of a
+                // crystal is featureless too, and brighter in its own frame than in its outline's.)
+                if (!(ref < lum(ds, (size_t)from) - eps)) continue;
+                const int k_lo = std::min(ds, (int)wmin[i]), k_hi = std::max(ds, (int)wmax[i]);
+                int a = ds, b = ds;
+                while (b < k_hi && lum(b + 1, i) - ref <= eps) ++b;
+                while (a > k_lo && lum(a - 1, i) - ref <= eps) --a;
+                // never toward more light: when the frames the cell's weak pixels have now show it darker than the
+                // last open frame does, that side is left alone. (Far background with nothing in focus: its frame
+                // past a brighter stretch can be the darkest of all, and the clamp drew the glow of what lies
+                // between over it.)
+                const float tol = 0.25f * eps;
+                if ((int)wmax[i] > b && lum(b, i) > lum((int)wmax[i], i) + tol) b = INT_MAX;
+                if ((int)wmin[i] < a && lum(a, i) > lum((int)wmin[i], i) + tol) a = INT_MIN;
+                if (a != INT_MIN) lo[i] = (float)a;
+                if (b != INT_MAX) hi[i] = (float)b;
+            }
+    };
+    {
+        const int nt = (int)std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()), 16u);
+        std::vector<std::thread> th;
+        for (int t = 0; t < nt; ++t) th.emplace_back(rows, (int)((long long)dh * t / nt), (int)((long long)dh * (t + 1) / nt));
+        for (auto& q : th) q.join();
+    }
+    CK(cudaMemcpy(d_c[0], lo.data(), nd * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_c[1], hi.data(), nd * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(0));
+    k_glow_apply<<<go, blk, 0, s>>>(d_W, d_D, ow, oh, dw, dh, t_weak, d_c[0], d_c[1]);
+    median5(d_D, d_t1, ow, oh, s);
+    k_glow_take<<<blocks1(n), 256, 0, s>>>(d_W, d_D, d_t1, d_t2, n, t_weak);
+    std::vector<float> out(n);
+    CK(cudaMemcpyAsync(out.data(), d_t2, n * sizeof(float), cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+    size_t moved = 0;
+    for (size_t i = 0; i < n; ++i) moved += std::fabs(out[i] - depth_s[i]) >= 2.f;
+    depth_s.swap(out);
+    return (double)moved / (double)n;
 }
 
 HostCompose download(const ComposeState& st) {

@@ -144,11 +144,13 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td>Violet</td><td>Warped far beyond the rest of the stack: shaken while the sensor was being read out.</td><td>Render &gt; Drop warped frames.</td></tr>
 </table>
 <p>The three Drop buttons are also in the toolbar; they untick the flagged frames and leave the files alone. <b>Render &gt; Tick all frames</b> puts every frame back.</p>
-<h3>Changing the order</h3>
+<h3>Changing the order, removing rows</h3>
 <ul>
-  <li><b>Drag</b> a row to move it.</li>
-  <li><b>Render &gt; Sort frames by name</b> or <b>by time taken</b> (the capture time in the file's EXIF; the file's modification time when there is none).</li>
-  <li><b>Right-click</b> a frame for: Add this frame again, Remove this copy, Move to top, Move to bottom, Reverse the whole order, Untick the frames above / below this one.</li>
+  <li><b>Drag</b> a row to move it. <kbd>Ctrl</kbd> + click and <kbd>Shift</kbd> + click select several rows, which move together.</li>
+  <li><b>Sort</b>, above the list: by name, by time taken (the capture time in the file's EXIF; the file's modification time when there is none), or reversed. The same is in the Render menu.</li>
+  <li><b>Remove</b>, above the list: the selected rows (<kbd>Delete</kbd> does the same), the unticked frames, or the greyed files. A removed row is out of the list only: the file stays on disk, and opening the folder again lists it.</li>
+  <li><b>Right-click</b> a frame for: Add this frame again, Remove from the list, Move to top, Move to bottom, Reverse the whole order, Untick the frames above / below this one. A greyed file's menu removes it, or every greyed file.</li>
+  <li><kbd>Ctrl</kbd> + <kbd>Z</kbd> undoes the last change to the list (a row dragged, a sort, rows removed, ticks), step by step back to the folder as it was opened; <kbd>Ctrl</kbd> + <kbd>Y</kbd> does it again.</li>
 </ul>
 </section>
 
@@ -640,10 +642,11 @@ li.aside { list-style:none; color:var(--dim); }
 <p>Four settings of B. Change one at a time and judge at 1:1; a <a href="#sweep">sweep</a> does this for you. <b>Defaults</b> restores them all.</p>
 <table>
   <tr><th>Setting</th><th>Default</th><th>Larger</th><th>Smaller</th></tr>
-  <tr><td>Depth resolution</td><td>1/4 of the sensor</td><td>1/2: fine detail behind crystals is kept, broad faint detail beside them is lost. More time and graphics memory (about 6 GB for 200 full frames). Full is for small stacks only.</td><td>1/4: broad faint detail beside crystals is kept. Fastest.</td></tr>
+  <tr><td>Depth resolution</td><td>1/4 of the sensor</td><td>1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals. More time and graphics memory (about 6 GB for 200 full frames). Full is for small stacks only.</td><td>1/4: broad faint detail is kept best. Fastest.</td></tr>
   <tr><td>Fine focus range</td><td>12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals to what is behind.</td><td>Fewer arcs, a wider band. 0 = no fine focus. auto = a fifth of the stack (12 to 60).</td></tr>
   <tr><td>Fine focus window</td><td>9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td>Edge fade</td><td>5 px</td><td>Softer transitions where neighbouring pixels come from different frames.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>
+  <tr><td>Keep edge glow off the background</td><td>checked</td><td colspan="2">B only. Checked: plain background on the dark side of a bright edge comes from a frame that edge's blur has not reached. Unchecked: every pixel from its own sharpest frame; a pale band or glow can lie beside crystals.</td></tr>
 </table>
 </section>
 
@@ -837,7 +840,7 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><b>Smoothing (C)</b><br>default 2</td><td>C is cleaner in flat areas; its weakest real detail goes with the grain. At 3, C is Cn.</td><td>More fine detail, more grain. 0 = none.</td></tr>
   <tr><td><b>Radius (C)</b><br>default 32 px</td><td>Fewer outlines beside strong edges (set it near the distance from the edge to the outline). A small feature close to a stronger edge at another depth is lost.</td><td>Such features are kept; more outlines. 0 = each point chooses alone.</td></tr>
   <tr><td><b>Radius (B)</b><br>default 0 = off</td><td>A strong edge takes more of what is beside it in B's depth; small features near it lose their depth.</td><td>The reverse.</td></tr>
-  <tr><td><b>Depth resolution</b><br>default 1/4</td><td>1/2: fine detail behind crystals is kept, broad faint detail beside them is lost. More time and graphics memory. Full only for small stacks.</td><td>1/4: broad faint detail beside crystals is kept. Fastest.</td></tr>
+  <tr><td><b>Depth resolution</b><br>default 1/4</td><td>1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals. More time and graphics memory. Full only for small stacks.</td><td>1/4: broad faint detail is kept best. Fastest.</td></tr>
   <tr><td><b>Fine focus range</b><br>default 12 frames</td><td>A narrower blurred band beside crystals. It may draw arcs around them, or look through clear crystals.</td><td>Fewer arcs, a wider band.</td></tr>
   <tr><td><b>Fine focus window</b><br>default 9 px</td><td>Smoother, less noise; fine detail follows its surroundings.</td><td>Fine detail is followed closer; more noise.</td></tr>
   <tr><td><b>Edge fade</b><br>default 5 px</td><td>Softer transitions between frames in B.</td><td>Crisper; the edge of a halo shows as a line.</td></tr>

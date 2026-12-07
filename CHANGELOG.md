@@ -4,6 +4,9 @@ The newest version first. In the program: Help > What's new.
 
 ## Next version
 
+- **Frame list:** **Sort** and **Remove** are above the list. Ctrl + click and Shift + click select several rows; Delete takes them out of the list, and so do Remove's entries for the unticked frames and the greyed files. The files stay on disk. **Ctrl + Z** undoes the last change to the list (a row dragged, a sort, rows removed, ticks); Ctrl + Y does it again.
+- **B, background beside bright crystals:** plain background on the dark side of a bright edge is taken from a frame that edge's blur has not reached, so the pale band beside crystals is narrower. Advanced > **Keep edge glow off the background**, checked by default.
+- **Depth resolution 1/2** measures the focus at two sizes of detail. Fewer dark soft patches inside broad crystals than before. 1/4 stays the default.
 - **Compare window, the list:** Ctrl + click and Shift + click select several images. **Remove** (or Delete) takes them out of the list, **Clear** empties it. A click on a column's heading sorts.
 - **Compare window, the list, more:** the arrow keys show the row they move to. A **Pane** column says which pane shows each image (L, R, 3, 4), a **Size** column its size in pixels; Change is there only with a sweep. Drag rows into another order, or onto a pane to show the image there. The files added are in the list again next time.
 - **Compare window, the buttons:** **Add image(s)…** comes first, outlined; Add frames and Open sweep follow it.

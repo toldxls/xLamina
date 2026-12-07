@@ -21,10 +21,12 @@
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QImageWriter>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -290,6 +292,16 @@ void MainWindow::buildMenus() {
                             "(shaken during the readout, beyond what Correct rolling-shutter warp can put back); then Render again.");
     tickAll_ = render->addAction("&Tick all frames", this, &MainWindow::tickAllFrames);
     tickAll_->setToolTip("Tick every frame in the list again (after dropping frames, or to start over).");
+    render->addSeparator();
+    // the list's own Undo: a row dragged by accident, a sort, rows removed, ticks (the text fields keep Ctrl+Z for
+    // themselves while one of them has the keyboard)
+    undoList_ = render->addAction("&Undo the last change to the frame list", this, [this] { stepList(false); });
+    undoList_->setShortcut(QKeySequence::Undo);
+    undoList_->setToolTip("Puts the frame list back as it was before the last change to it: a row moved, a sort, rows removed, ticks.");
+    undoList_->setEnabled(false);
+    redoList_ = render->addAction("Re&do it", this, [this] { stepList(true); });
+    redoList_->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
+    redoList_->setEnabled(false);
     render->addSeparator();
     // the list is the stack order ("more options for sorting frames. By time taken, alphabetical")
     sortName_ = render->addAction("Sort frames by &name", this, [this] { sortFrames(false); });
@@ -586,9 +598,16 @@ void MainWindow::buildUi() {
     frameList_->setUniformItemSizes(true);
     frameList_->setDragDropMode(QAbstractItemView::InternalMove);   // drag to reorder: the list order is the stack order
     frameList_->setDefaultDropAction(Qt::MoveAction);
+    frameList_->setSelectionMode(QAbstractItemView::ExtendedSelection);   // Ctrl / Shift + click: several rows to drag or remove
     frameList_->setContextMenuPolicy(Qt::CustomContextMenu);
-    frameList_->setToolTip("The stack's frames, in stack order: drag to reorder, right-click to add a frame again or move it.\n"
+    frameList_->setToolTip("The stack's frames, in stack order: drag to reorder, right-click for more.\n"
+                           "Ctrl + click and Shift + click select several; Delete takes them out of the list (the files stay on disk).\n"
                            "Click one to see it at full resolution; greyed files are not part of the stack.");
+    {
+        QShortcut* del = new QShortcut(QKeySequence::Delete, frameList_);
+        del->setContext(Qt::WidgetShortcut);
+        connect(del, &QShortcut::activated, this, &MainWindow::removeSelectedFrames);
+    }
     // the master tick under the dock's title, in line with the rows' ticks: ticked = every frame
     // in the render, clear = none, partly filled = some; a click ticks every frame unless all were ticked, then it clears them
     QWidget* framesBox = new QWidget;
@@ -603,6 +622,42 @@ void MainWindow::buildUi() {
     allFrames_->setToolTip("Tick or untick every frame of the stack at once. Partly filled: some frames are unticked.");
     hl->addWidget(allFrames_);
     hl->addStretch(1);
+    // sorting and removing, where the list is: both were only in the right-click menu of a frame's row
+    QToolButton* sortBtn = new QToolButton;
+    sortBtn->setText("Sort");
+    sortBtn->setAutoRaise(true);
+    sortBtn->setPopupMode(QToolButton::InstantPopup);
+    sortBtn->setToolTip("Put the list, and so the stack, in order: by file name, by the time the frames were taken, or reversed.");
+    QMenu* sortMenu = new QMenu(sortBtn);
+    sortMenu->addAction("By name", this, [this] { sortFrames(false); });
+    sortMenu->addAction("By time taken", this, [this] { sortFrames(true); });
+    sortMenu->addSeparator();
+    sortMenu->addAction("Reverse the order", this, &MainWindow::reverseFrames);
+    sortBtn->setMenu(sortMenu);
+    hl->addWidget(sortBtn);
+    QToolButton* removeBtn = new QToolButton;
+    removeBtn->setText("Remove");
+    removeBtn->setAutoRaise(true);
+    removeBtn->setPopupMode(QToolButton::InstantPopup);
+    removeBtn->setToolTip("Take rows out of the list. The files stay on disk; opening the folder again lists them all.");
+    QMenu* removeMenu = new QMenu(removeBtn);
+    removeMenu->addAction("The selected rows (Delete)", this, &MainWindow::removeSelectedFrames);
+    removeMenu->addAction("The unticked frames", this, [this] {
+        QList<QListWidgetItem*> rows;
+        for (int r = 0; r < frameList_->count(); ++r) {
+            QListWidgetItem* o = frameList_->item(r);
+            if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool() && o->checkState() != Qt::Checked) rows << o;
+        }
+        removeFrameRows(rows);
+    });
+    removeMenu->addAction("The greyed files (not part of the stack)", this, [this] {
+        QList<QListWidgetItem*> rows;
+        for (int r = 0; r < frameList_->count(); ++r)
+            if (frameList_->item(r)->data(Qt::UserRole).toInt() < 0) rows << frameList_->item(r);
+        removeFrameRows(rows);
+    });
+    removeBtn->setMenu(removeMenu);
+    hl->addWidget(removeBtn);
     fbl->addWidget(head);
     fbl->addWidget(frameList_, 1);
     connect(allFrames_, &QCheckBox::clicked, this, [this] {
@@ -628,6 +683,18 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::LeftDockWidgetArea, framesDock_);
     connect(frameList_, &QListWidget::currentRowChanged, this, &MainWindow::showFrame);
     connect(frameList_, &QListWidget::customContextMenuRequested, this, &MainWindow::frameMenu);
+    // Undo: every change to the list's rows is looked at once the event that made it is over (listChanged)
+    listWatch_.setSingleShot(true);
+    connect(&listWatch_, &QTimer::timeout, this, &MainWindow::listChanged);
+    {
+        auto poke = [this] { if (!listWatch_.isActive()) listWatch_.start(0); };
+        QAbstractItemModel* m = frameList_->model();
+        connect(m, &QAbstractItemModel::rowsInserted, this, poke);
+        connect(m, &QAbstractItemModel::rowsRemoved, this, poke);
+        connect(m, &QAbstractItemModel::rowsMoved, this, poke);
+        connect(m, &QAbstractItemModel::layoutChanged, this, poke);
+        connect(m, &QAbstractItemModel::dataChanged, this, poke);
+    }
 
     // ---- right: parameters (in a scroll area: the panel is taller than small screens)
     QDockWidget* params = new QDockWidget("Render", this);
@@ -857,9 +924,12 @@ void MainWindow::buildUi() {
     depthRes_->addItem("1/2 of the sensor", 0.5);
     depthRes_->addItem("Full (small stacks only)", 1.0);
     depthRes_->setCurrentIndex(0);
+    // (1/2 measures the focus at two scales, StackOptions::po.depth_two_scale: with one scale it lost broad faint
+    // detail on every stack it was compared on)
     depthRes_->setToolTip("Resolution of B's depth map.\n"
-                          "1/4 (default): broad faint detail beside crystals is kept. Fastest.\n"
-                          "1/2: fine detail behind crystals is kept, the broad is lost. About 6 GB of GPU memory for 200 full frames.\n"
+                          "1/4 (default): broad faint detail is kept best. Fastest.\n"
+                          "1/2: cleaner gaps and edges around stacked crystals; soft patches can appear inside broad crystals.\n"
+                          "About 6 GB of GPU memory for 200 full frames.\n"
                           "Full: small stacks only (about 25 GB for 200 frames).");
     al->addRow("Depth resolution", depthRes_);
     depthFmPx_ = fixed(dspin(1, 30, 1, 6, 0, " px", "Window of the normalised Laplacian in the depth volume, in depth-volume pixels. Default 6;\n"
@@ -882,6 +952,12 @@ void MainWindow::buildUi() {
     softPx_ = dspin(0.5, 30, 0.5, 5, 1, " px", "Width of the blend where neighbouring pixels of B come from different frames, in sensor pixels.\n"
                                                 "Larger: softer transitions. Smaller: crisper; the edge of a halo shows as a line. Default 5.");
     al->addRow("Edge fade", softPx_);
+    glowGuard_ = new QCheckBox("Keep edge glow off the background");
+    glowGuard_->setChecked(true);
+    glowGuard_->setToolTip("B only.\n"
+                           "Checked = featureless background on the dark side of a bright edge comes from a frame that edge's blur has not reached.\n"
+                           "Unchecked = every pixel from its own sharpest frame; a pale band or glow can lie beside crystals. Default: checked.");
+    al->addRow("", glowGuard_);
     haloPrior_ = fixed(dspin(0, 10, 0.5, 2, 1, "", "B's preference for darker frames beside bright objects (the spill zone). Default 2."));
     darkPrior_ = fixed(dspin(0, 10, 0.5, 1, 1, "", "B's preference for darker frames in featureless pixels (defocused background). Default 1."));
     darkReach_ = fixed(dspin(0, 200, 4, 24, 0, " px", "How far from sharp content the dark prior stays off, in sensor pixels. Default 24."));
@@ -894,7 +970,7 @@ void MainWindow::buildUi() {
     resetAdv->setToolTip("Put every advanced setting back to its default.");
     connect(resetAdv, &QPushButton::clicked, this, [this] {
         depthRes_->setCurrentIndex(0);
-        refineR_->setValue(12); refineFmPx_->setValue(9); softPx_->setValue(5);
+        refineR_->setValue(12); refineFmPx_->setValue(9); softPx_->setValue(5); glowGuard_->setChecked(true);
     });
     al->addRow("", resetAdv);
     pl->addWidget(advanced_);
@@ -1081,6 +1157,7 @@ void MainWindow::loadSettings() {
     refineR_->setValue(panel2 ? s.value("refineR", 12).toInt() : 12);
     refineFmPx_->setValue(panel2 ? s.value("refineFmPx", 9.0).toDouble() : 9.0);
     softPx_->setValue(panel2 ? s.value("fade", 5.0).toDouble() : 5.0);
+    glowGuard_->setChecked(panel2 ? s.value("glowGuard", true).toBool() : true);
     s.endGroup();
     perfToUi(PerfSettings::load(s));
 }
@@ -1119,6 +1196,7 @@ void MainWindow::saveSettings() {
     s.setValue("refineR", refineR_->value());
     s.setValue("refineFmPx", refineFmPx_->value());
     s.setValue("fade", softPx_->value());
+    s.setValue("glowGuard", glowGuard_->isChecked());
     s.endGroup();
     perfFromUi().save(s);
 }
@@ -1139,7 +1217,7 @@ void MainWindow::resetSettings() {
     bradius_->setValue(0);
     advanced_->setChecked(false);
     depthRes_->setCurrentIndex(0);
-    refineR_->setValue(12); refineFmPx_->setValue(9); softPx_->setValue(5);
+    refineR_->setValue(12); refineFmPx_->setValue(9); softPx_->setValue(5); glowGuard_->setChecked(true);
     perfToUi(PerfSettings());
     note("Settings reset to the defaults.", 4000);
 }
@@ -1403,6 +1481,7 @@ void MainWindow::syncDustRow() {
                           : "Untick to leave this frame out of the render. Wobble numbers appear here after a render.");
     }
     syncAllFramesBox();
+    listNow_ = listState();   // not a change of the user's: nothing for Undo
 }
 
 // The engine writes each output under its own name (B.tif, C.tif) into the output folder, so a render replaces the
@@ -1624,6 +1703,7 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     dropShifted_->setEnabled(false);
     dropSoft_->setEnabled(false);
     dropWarped_->setEnabled(false);
+    resetListHistory();   // its states and the parked rows refer to the rows about to go
     frameList_->clear();
     liveItem_ = markedItem_ = nullptr;   // the rows they pointed at are gone
     liveView_->hide();
@@ -1676,6 +1756,7 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     framesDock_->setWindowTitle(QString("Frames (%1)").arg(frames_.size()));
     syncDustRow();   // the dust map in use, when it is one of these files: listed, never stacked
     syncAllFramesBox();
+    listNow_ = listState();   // Undo starts from the folder as opened
     QString note =QString("%1 frames of %2 x %3").arg(frames_.size()).arg(best.first).arg(best.second);
     if (!only.isEmpty()) note += " (the files you chose; the rest of the folder is left out)";
     if (skipped) note += QString(" (%1 other file%2 left out: point at a grey row for the reason)").arg(skipped).arg(skipped > 1 ? "s" : "");
@@ -1729,6 +1810,7 @@ void MainWindow::onThumbnail(int index, QImage image) {
     QIcon icon(QPixmap::fromImage(forDisplay(image)));
     for (int r = 0; r < frameList_->count(); ++r)   // every row showing this frame (a frame can be listed more than once)
         if (frameList_->item(r)->data(Qt::UserRole).toInt() == index) frameList_->item(r)->setIcon(icon);
+    for (QListWidgetItem* it : parked_) if (it->data(Qt::UserRole).toInt() == index) it->setIcon(icon);   // a removed row that Undo may bring back
 }
 
 // Right-click on a frame: add it to the stack again, remove a
@@ -1737,15 +1819,28 @@ void MainWindow::frameMenu(const QPoint& pos) {
     QListWidgetItem* it = frameList_->itemAt(pos);
     if (!it || worker_.running()) return;
     int idx = it->data(Qt::UserRole).toInt();
-    if (idx < 0) return;
-    int copies = 0;
-    for (int r = 0; r < frameList_->count(); ++r) if (frameList_->item(r)->data(Qt::UserRole).toInt() == idx) ++copies;
+    if (idx < 0) {   // a greyed file: not a frame, so all there is to do with it is to take it out of the list
+        QMenu menu(this);
+        QAction* one = menu.addAction("Remove from the list");
+        QAction* all = menu.addAction("Remove every greyed file from the list");
+        QAction* chosen = menu.exec(frameList_->viewport()->mapToGlobal(pos));
+        QList<QListWidgetItem*> rows;
+        if (chosen == one) rows << it;
+        else if (chosen == all)
+            for (int r = 0; r < frameList_->count(); ++r)
+                if (frameList_->item(r)->data(Qt::UserRole).toInt() < 0) rows << frameList_->item(r);
+        removeFrameRows(rows);
+        return;
+    }
+    // the rows the menu acts on: the selection when the click was on one of several selected rows, else the row clicked
+    QList<QListWidgetItem*> picked = frameList_->selectedItems();
+    if (picked.size() < 2 || !picked.contains(it)) picked = {it};
     QMenu menu(this);
     QAction* show = menu.addAction("Show in the compare window");
     menu.addSeparator();
     QAction* again = menu.addAction("Add this frame again (after this one)");
-    QAction* remove = menu.addAction("Remove this copy");
-    remove->setEnabled(copies > 1);
+    QAction* remove = menu.addAction(picked.size() > 1 ? QString("Remove these %1 rows from the list").arg(picked.size()) : QString("Remove from the list"));
+    remove->setToolTip("The file stays on disk; opening the folder again lists it.");
     menu.addSeparator();
     QAction* top = menu.addAction("Move to top (first frame)");
     QAction* bottom = menu.addAction("Move to bottom (last frame)");
@@ -1757,11 +1852,15 @@ void MainWindow::frameMenu(const QPoint& pos) {
     menu.addSeparator();
     QAction* byName = menu.addAction("Sort by name");
     QAction* byTime = menu.addAction("Sort by time taken");
+    menu.addSeparator();
+    menu.addAction(undoList_);
+    menu.addAction(redoList_);
     QAction* chosen = menu.exec(frameList_->viewport()->mapToGlobal(pos));
-    if (!chosen) return;
+    if (!chosen || chosen == undoList_ || chosen == redoList_) return;
     if (chosen == show) { twoUp(); if (twoUp_) twoUp_->showFrame(frames_[idx]); return; }   // lined up with the render, when it is one of its frames
     int row = frameList_->row(it);
     if (chosen == byName || chosen == byTime) { sortFrames(chosen == byTime); return; }
+    listCommand_ = true;
     if (chosen == again) {
         QListWidgetItem* c = new QListWidgetItem(QFileInfo(frames_[idx]).fileName() + "  (again)");
         c->setSizeHint(it->sizeHint());
@@ -1772,27 +1871,13 @@ void MainWindow::frameMenu(const QPoint& pos) {
         c->setToolTip("A second copy of this frame in the stack. Right-click to remove it.");
         frameList_->insertItem(row + 1, c);
     } else if (chosen == remove) {
-        // the row goes out of everything that points at rows first: the last render's list (the labels and the
-        // soft-frame cutoff walk it) and the flagged lists (Drop shifted / soft / warped untick them)
-        QListWidgetItem* gone = frameList_->item(row);
-        if (jobItems_.contains(gone)) jobItems_.clear();   // the labels no longer match the list: they stay as they are
-        shifted_.removeAll(gone);
-        soft_.removeAll(gone);
-        warped_.removeAll(gone);
-        if (liveItem_ == gone) liveItem_ = nullptr;
-        if (markedItem_ == gone) markedItem_ = nullptr;
-        dropShifted_->setEnabled(!shifted_.isEmpty());
-        dropSoft_->setEnabled(!soft_.isEmpty());
-        dropWarped_->setEnabled(!warped_.isEmpty());
-        delete frameList_->takeItem(row);
+        removeFrameRows(picked);
     } else if (chosen == top || chosen == bottom) {
         QListWidgetItem* moved = frameList_->takeItem(row);
         frameList_->insertItem(chosen == top ? 0 : frameList_->count(), moved);
         frameList_->setCurrentItem(moved);
     } else if (chosen == reverse) {
-        QList<QListWidgetItem*> items;
-        while (frameList_->count()) items.prepend(frameList_->takeItem(0));
-        for (QListWidgetItem* i : items) frameList_->addItem(i);
+        reverseFrames();
     } else {
         for (int r = 0; r < frameList_->count(); ++r) {
             QListWidgetItem* o = frameList_->item(r);
@@ -1802,6 +1887,208 @@ void MainWindow::frameMenu(const QPoint& pos) {
             else if (chosen == untickBelow && r > row) o->setCheckState(Qt::Unchecked);
         }
     }
+}
+
+// Rows out of the list: frames (they leave the stack; a frame's second copy is a row like any other) and greyed
+// files alike. Nothing is deleted on disk, and opening the folder again lists every file. The rows are parked, not
+// deleted (Undo puts them back, and the last render's rows stay valid); the flagged lists (Drop shifted / soft /
+// warped untick and count them) let go of them.
+void MainWindow::removeFrameRows(const QList<QListWidgetItem*>& rows) {
+    if (rows.isEmpty()) return;
+    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    int frames = 0, other = 0;
+    const int at = frameList_->row(rows.first());
+    {
+        const QSignalBlocker quiet(frameList_);   // (each row taken would show its neighbour at full resolution)
+        for (QListWidgetItem* gone : rows) {
+            const int r = frameList_->row(gone);
+            if (r < 0) continue;
+            (gone->data(Qt::UserRole).toInt() >= 0 ? frames : other)++;
+            shifted_.removeAll(gone);
+            soft_.removeAll(gone);
+            warped_.removeAll(gone);
+            gone->setSelected(false);
+            parked_ << frameList_->takeItem(r);
+        }
+    }
+    if (!frames && !other) return;
+    listCommand_ = true;
+    dropShifted_->setEnabled(!shifted_.isEmpty());
+    dropSoft_->setEnabled(!soft_.isEmpty());
+    dropWarped_->setEnabled(!warped_.isEmpty());
+    if (frameList_->count()) {
+        frameList_->setCurrentRow(std::min(std::max(at, 0), frameList_->count() - 1));
+        showFrame(frameList_->currentRow());
+    }
+    syncAllFramesBox();
+    QStringList what;
+    if (frames) what << QString("%1 frame%2").arg(frames).arg(frames == 1 ? "" : "s");
+    if (other) what << QString("%1 greyed file%2").arg(other).arg(other == 1 ? "" : "s");
+    note(what.join(" and ") + " taken out of the list (the files stay on disk). Ctrl+Z puts them back.", 8000);
+}
+
+void MainWindow::removeSelectedFrames() {
+    const QList<QListWidgetItem*> rows = frameList_->selectedItems();
+    if (rows.isEmpty()) { note("Select the rows to remove first (Ctrl + click and Shift + click select several).", 5000); return; }
+    removeFrameRows(rows);
+}
+
+void MainWindow::reverseFrames() {
+    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (frameList_->count() < 2) return;
+    listCommand_ = true;
+    QListWidgetItem* current = frameList_->currentItem();
+    {
+        const QSignalBlocker quiet(frameList_);
+        QList<QListWidgetItem*> items;
+        while (frameList_->count()) items.prepend(frameList_->takeItem(0));
+        for (QListWidgetItem* i : items) frameList_->addItem(i);
+        if (current) frameList_->setCurrentItem(current);
+    }
+    if (current) frameList_->scrollToItem(current);
+    note("The order of the frames reversed. Ctrl+Z puts it back.", 6000);
+}
+
+// ---- Undo for the list
+
+MainWindow::ListState MainWindow::listState() const {
+    ListState s;
+    const int n = frameList_->count();
+    s.rows.reserve(n);
+    s.ticks.reserve(n);
+    for (int r = 0; r < n; ++r) {
+        QListWidgetItem* it = frameList_->item(r);
+        s.rows << it;
+        // a greyed file and the dust map's row have no tick of the user's
+        s.ticks << (it->data(Qt::UserRole).toInt() < 0 || it->data(kDustRowRole).toBool() ? -1 : (int)it->checkState());
+    }
+    return s;
+}
+
+// Called once the event that changed the list is over (listWatch_), and before a step of Undo. A render's labels,
+// tints and thumbnails change rows too, but neither their order nor their ticks: those end here.
+void MainWindow::listChanged() {
+    ListState now = listState();
+    const bool command = listCommand_;
+    listCommand_ = false;
+    if (now == listNow_) return;
+    const bool reordered = now.rows != listNow_.rows && now.rows.size() == listNow_.rows.size();
+    if (!listNow_.rows.isEmpty()) {
+        listUndo_ << listNow_;
+        if (listUndo_.size() > 200) listUndo_.removeFirst();
+        listRedo_.clear();
+    }
+    listNow_ = std::move(now);
+    undoList_->setEnabled(!listUndo_.isEmpty());
+    redoList_->setEnabled(false);
+    // a row dragged, on purpose or not: the order is the stack order, so say that it changed and how to get it back
+    if (reordered && !command && !worker_.running()) note("The order of the frames changed (a row was dragged). Ctrl+Z puts it back.", 8000);
+}
+
+void MainWindow::applyListState(const ListState& s) {
+    QListWidgetItem* current = frameList_->currentItem();
+    {
+        const QSignalBlocker quiet(frameList_);
+        QList<QListWidgetItem*> was;
+        while (frameList_->count()) was << frameList_->takeItem(0);
+        for (QListWidgetItem* it : was)
+            if (!s.rows.contains(it)) {   // a row this state does not have (added again, or removed in it): parked
+                parked_ << it;
+                shifted_.removeAll(it);
+                soft_.removeAll(it);
+                warped_.removeAll(it);
+            }
+        for (int i = 0; i < s.rows.size(); ++i) {
+            QListWidgetItem* it = s.rows[i];
+            parked_.removeAll(it);
+            frameList_->addItem(it);
+            if (s.ticks[i] >= 0 && it->data(Qt::UserRole).toInt() >= 0 && !it->data(kDustRowRole).toBool()) it->setCheckState((Qt::CheckState)s.ticks[i]);
+        }
+        if (current && frameList_->row(current) >= 0) frameList_->setCurrentItem(current);
+        else if (frameList_->count()) frameList_->setCurrentRow(0);
+    }
+    if (QListWidgetItem* c = frameList_->currentItem()) {
+        frameList_->scrollToItem(c);
+        if (c != current) showFrame(frameList_->currentRow());
+    }
+    dropShifted_->setEnabled(!shifted_.isEmpty());
+    dropSoft_->setEnabled(!soft_.isEmpty());
+    dropWarped_->setEnabled(!warped_.isEmpty());
+    syncAllFramesBox();
+}
+
+void MainWindow::stepList(bool redo) {
+    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    listChanged();   // a change not yet looked at
+    QList<ListState>& from = redo ? listRedo_ : listUndo_;
+    QList<ListState>& to = redo ? listUndo_ : listRedo_;
+    if (from.isEmpty()) { note(redo ? "Nothing to redo in the frame list." : "Nothing to undo in the frame list.", 4000); return; }
+    const ListState before = listNow_;
+    to << before;
+    applyListState(from.takeLast());
+    listNow_ = listState();
+    listCommand_ = false;
+    undoList_->setEnabled(!listUndo_.isEmpty());
+    redoList_->setEnabled(!listRedo_.isEmpty());
+    const int rows = listNow_.rows.size() - before.rows.size();
+    int ticks = 0;
+    if (!rows && listNow_.rows == before.rows)
+        for (int i = 0; i < listNow_.ticks.size(); ++i) ticks += listNow_.ticks[i] != before.ticks[i];
+    const QString what = rows > 0 ? QString("%1 row%2 back in the list").arg(rows).arg(rows == 1 ? "" : "s")
+                         : rows < 0 ? QString("%1 row%2 out of the list again").arg(-rows).arg(rows == -1 ? "" : "s")
+                         : ticks ? QString(redo ? "the ticks of %1 frame%2 changed again" : "the ticks of %1 frame%2 as they were").arg(ticks).arg(ticks == 1 ? "" : "s")
+                                 : QString(redo ? "the frames in the changed order again" : "the order of the frames as it was");
+    note(QString(redo ? "Redone: %1." : "Undone: %1.").arg(what) + (redo ? "" : " Ctrl+Y does it again."), 6000);
+}
+
+void MainWindow::resetListHistory() {
+    listWatch_.stop();
+    listUndo_.clear();
+    listRedo_.clear();
+    listNow_ = ListState();
+    listCommand_ = false;
+    qDeleteAll(parked_);
+    parked_.clear();
+    if (undoList_) undoList_->setEnabled(false);
+    if (redoList_) redoList_->setEnabled(false);
+}
+
+// Developer aid (--regions "fl,..."): what the list's buttons, keys and a drag do, without a mouse. The answer is
+// the list as it stands: the rows' names in order (a dot after an unticked one, brackets round a greyed one), then
+// how many steps Undo and Redo hold.
+QString MainWindow::testFrameList(const QStringList& f) {
+    auto rowOf = [this](const QString& name) -> QListWidgetItem* {
+        for (int r = 0; r < frameList_->count(); ++r) if (frameList_->item(r)->text().startsWith(name)) return frameList_->item(r);
+        return nullptr;
+    };
+    listChanged();
+    const QString c = f.value(0);
+    if (c == "sel") {
+        frameList_->clearSelection();
+        for (const QString& n : f.mid(1)) if (QListWidgetItem* it = rowOf(n)) it->setSelected(true);
+    } else if (c == "rm") removeSelectedFrames();
+    else if (c == "rmgrey") {
+        QList<QListWidgetItem*> rows;
+        for (int r = 0; r < frameList_->count(); ++r) if (frameList_->item(r)->data(Qt::UserRole).toInt() < 0) rows << frameList_->item(r);
+        removeFrameRows(rows);
+    } else if (c == "mv" && f.size() == 3) {   // what a drop does: QListView::dropEvent moves the row in the model
+        if (QListWidgetItem* it = rowOf(f[1])) frameList_->model()->moveRow(QModelIndex(), frameList_->row(it), QModelIndex(), f[2].toInt());
+    } else if (c == "untick" && f.size() == 2) { if (QListWidgetItem* it = rowOf(f[1])) it->setCheckState(Qt::Unchecked); }
+    else if (c == "sort" && f.size() == 2) sortFrames(f[1].toInt() != 0);
+    else if (c == "rev") reverseFrames();
+    else if (c == "undo") stepList(false);
+    else if (c == "redo") stepList(true);
+    listChanged();
+    QStringList names;
+    for (int r = 0; r < frameList_->count(); ++r) {
+        QListWidgetItem* it = frameList_->item(r);
+        QString n = it->text().section(' ', 0, 0);
+        n = QFileInfo(n).completeBaseName().right(4);
+        if (it->data(Qt::UserRole).toInt() < 0) n = "[" + n + "]";
+        else if (it->checkState() != Qt::Checked) n += ".";
+        names << n;
+    }
+    return QString("%1 | undo %2 redo %3 parked %4 | %5").arg(names.join(' ')).arg(listUndo_.size()).arg(listRedo_.size()).arg(parked_.size()).arg(statusBar()->currentMessage());
 }
 
 // The live view: while frames stream (reading, pass 1 forward, pass 2 backward,
@@ -2236,6 +2523,7 @@ void MainWindow::testRegions(const QString& spec, const QString& dir) {
                 if (f.size() == 1 && f[0] == "reset") { twoUp_->testReset(); log("reset: " + twoUp_->testState()); continue; }   // (its question is answered by --auto-boxes)
                 if (f.size() == 1 && f[0] == "off") { twoUp_->setRetouch(false); log("retouch off: " + twoUp_->testState()); continue; }
                 if (f.size() == 1 && f[0] == "end") { QTimer::singleShot(300, this, &QWidget::close); return; }
+                if (f.size() >= 2 && f[0] == "fl") { log("frame list " + f.mid(1).join(',') + ": " + testFrameList(f.mid(1))); continue; }
                 if (f.size() == 1 && f[0] == "list") { log("list: " + twoUp_->testList()); continue; }   // the compare window's rows and what its panes show
                 // the list's own controls: "rows,NAME,NAME" selects, "rm" removes the selected, "clear,K" is the Clear menu's
                 // entry K, "sort,COLUMN,DOWN" a click on a heading (-1: as added), "side" the selected side by side,
@@ -2485,6 +2773,7 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
     if (fixBanding_->isChecked()) builtTag_ += "_band";
     if (advanced_->isChecked()) {
         jo.stack.po.depth_fraction = depthRes_->currentData().toDouble();
+        jo.stack.po.depth_two_scale = depthRes_->currentIndex() == 1;   // 1/2: the focus at two scales
         jo.stack.po.radius_px = focusRadius_->value();
         jo.stack.po.power = focusPower_->value();
         jo.stack.po.depth_fm_px = depthFmPx_->value();
@@ -2492,6 +2781,7 @@ bool MainWindow::buildJob(JobOptions& jo, bool interactive) {
         jo.stack.refine_r = refineR_->value();
         jo.stack.refine_fm_px = refineFmPx_->value();
         jo.stack.b_fade = softPx_->value();
+        jo.stack.glow_guard = glowGuard_->isChecked();
         jo.stack.halo_prior = haloPrior_->value();
         jo.stack.dark_prior = darkPrior_->value();
         jo.stack.dark_reach_px = darkReach_->value();
@@ -2686,7 +2976,7 @@ void MainWindow::logRunStart(const QString& what, const stackcore::JobOptions& j
              .arg(outs.join(',')).arg(jo.stack.po.g.scale).arg(QString::fromStdString(jo.align.ref_rule)).arg(jo.align.lock_scale)
              .arg(interp_->currentText()).arg(jo.stack.c_smoothing).arg(jo.stack.po.c_radius_px).arg(jo.stack.po.b_radius_px).arg(fov_->value());
     l << QString("rolling-shutter fix %1; banding fix %2; depth resolution %3; advanced %4; live view 1/%5")
-             .arg(jo.stack.fix_rs).arg(jo.stack.fix_banding).arg(jo.stack.po.depth_fraction).arg(advanced_->isChecked()).arg(liveRes_->currentData().toInt());
+             .arg(jo.stack.fix_rs).arg(jo.stack.fix_banding).arg(QString::number(jo.stack.po.depth_fraction) + (jo.stack.po.depth_two_scale ? " at two scales" : "")).arg(advanced_->isChecked()).arg(liveRes_->currentData().toInt());
     l << (jo.dust ? QString("dust map %1: %2 x %3, %4 spots").arg(QString::fromStdString(jo.dust->name)).arg(jo.dust->w).arg(jo.dust->h).arg(jo.dust->spots) : QString("no dust map"));
     l << perfFromUi().summary();
     l << "now: " + hostSummary();
@@ -3087,6 +3377,7 @@ void MainWindow::tickAllFrames() {
 void MainWindow::sortFrames(bool byTime) {
     if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
     if (frameList_->count() < 2) return;
+    listCommand_ = true;
     QCollator coll;
     coll.setNumericMode(true);
     coll.setCaseSensitivity(Qt::CaseInsensitive);

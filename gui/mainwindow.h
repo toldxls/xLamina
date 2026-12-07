@@ -128,6 +128,12 @@ private slots:
     void tickAllFrames();
     void syncAllFramesBox();   // the master tick above the list mirrors the rows: all, none or some ticked
     void sortFrames(bool byTime);   // the list (= the stack order) by file name, or by the capture time (EXIF; file time when absent)
+    void removeFrameRows(const QList<QListWidgetItem*>& rows);   // rows out of the list, and so out of the stack; the files stay on disk
+    void removeSelectedFrames();
+    void reverseFrames();
+public:
+    QString testFrameList(const QStringList& f);   // developer aid (--regions "fl,..."): the list's commands without a mouse
+private slots:
 
 private:
     friend class ManualShots;   // developer aid: the manual's screen grabs (manualshots.h)
@@ -195,6 +201,27 @@ private:
     // only when a render or a sweep starts. A job that was built and not run (the sweep dialog cancelled, the
     // benchmark, a composite) left the last render's flags and labels pointing at other rows
     QList<QListWidgetItem*> builtItems_;
+    // Undo for the list (Ctrl+Z): the rows in their order with their ticks, before each change. Whatever changed the
+    // list (a drag, a sort, Remove, a tick, Drop shifted) is found by comparing after the event that did it, so no
+    // command has to record itself. Rows taken out are parked, not deleted, until another folder is opened: Undo
+    // puts the same rows back, and everything that points at rows stays valid.
+    struct ListState {
+        QList<QListWidgetItem*> rows;
+        QList<int> ticks;
+        bool operator==(const ListState& o) const { return rows == o.rows && ticks == o.ticks; }
+    };
+    QList<ListState> listUndo_, listRedo_;
+    ListState listNow_;
+    QList<QListWidgetItem*> parked_;
+    QTimer listWatch_;
+    bool listCommand_ = false;   // the change being recorded came from a command that says what it did (no note about dragging)
+    QAction* undoList_ = nullptr;
+    QAction* redoList_ = nullptr;
+    ListState listState() const;
+    void applyListState(const ListState& s);
+    void listChanged();          // records the state before a change, when there was one
+    void stepList(bool redo);
+    void resetListHistory();     // another folder: nothing to undo, the parked rows deleted
     QString builtTag_;
     // the output folder already holds B.tif, C.tif ... of an earlier render: "ask" before a render replaces them,
     // "replace", or "keep" (the engine renames them with their own time). False = the render is not to start
@@ -368,6 +395,7 @@ private:
     QSpinBox* refineR_ = nullptr;
     QDoubleSpinBox* refineFmPx_ = nullptr;
     QDoubleSpinBox* softPx_ = nullptr;
+    QCheckBox* glowGuard_ = nullptr;    // B: featureless background beside a bright edge takes no frame with that edge's blur on it (StackOptions::glow_guard)
     QDoubleSpinBox* haloPrior_ = nullptr;
     QDoubleSpinBox* darkPrior_ = nullptr;
     QDoubleSpinBox* darkReach_ = nullptr;

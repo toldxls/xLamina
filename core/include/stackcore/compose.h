@@ -68,6 +68,31 @@ void refine_depth(std::vector<float>& depth_s, const std::vector<float>& conf, c
 // (something sharp inside or behind a translucent crystal, FINDINGS 57). A patch that is not takes the best frame
 // within 1.5 of the smooth depth.
 
+// ---- glow guard (StackOptions::glow_guard): no frame beside a strong edge in which that edge's blur lies on it
+//
+// A sharp edge out of focus spreads over the background beside it: by a few px a frame or two away, by tens of px
+// tens of frames away. The fine depth of featureless background there is whatever frame drew the rim of that blur
+// most strongly, or the background's own frame far behind, and either shows the edge's light on the background: the
+// soft band and the glow round a crystal. The frames themselves say where that light starts. Per cell of the depth
+// grid, the smoothed brightness kept from the depth stage (h_lum: K planes of dw x dh, float16) is followed from the
+// frame of the nearest strong edge (a source: gradient of the guide, sigma 2 sensor px, at least t_src) toward the
+// cell's own frames for as long as it is no brighter than in the source's frame (by more than eps: the guard takes light
+// away and never adds any, a frame in which the cell is darker stays open); the frames past that
+// point are closed to the cell's weak pixels (gradient under `weak` of the brightness around them, per sensor px), which
+// take the last open one. Pixels with
+// detail of their own keep their frame, and so does everything on the bright side of its edge (brighter in the
+// source's frame than the edge itself: the edge's blur takes light from that side). A source two or four times stronger is taken instead of the nearest one
+// when the cell is darker in its frame (the glow of a large crystal over small detail nearer by).
+struct GlowParams {
+    float t_src = 0.015f;                       // luma per sensor px
+    float weak = 0.012f;                        // gradient / local brightness, per sensor px
+    float eps_abs = 0.008f, eps_rel = 0.06f;    // the brightness may differ by max(eps_abs, eps_rel x its value)
+    int tiers = 3;
+};
+// depth_s in place; d_guide (ow x oh) on the current device. Returns the share of pixels moved by 2 frames or more.
+double glow_guard(std::vector<float>& depth_s, const float* d_guide, int ow, int oh, double scale, const uint16_t* h_lum,
+                  int dw, int dh, int K, const GlowParams& p, cudaStream_t s);
+
 // depth_smooth = clip(guided_filter(guide, median5(median5(depth_s)), max(2, round(40 scale)), 2e-3), 0, n-1)
 std::vector<float> smooth_depth(const std::vector<float>& depth_s, const float* d_guide_full, int ow, int oh, double scale, int n,
                                 cudaStream_t s);
