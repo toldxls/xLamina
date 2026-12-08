@@ -10,6 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <unordered_map>
 #include <new>
 #include <string>
 #include <thread>
@@ -425,6 +427,22 @@ bool focus_at(const StackOptions& base, int x, int y, int radius, std::vector<do
 
 // ---- alignment
 
+// What alignments measured, kept between runs (the GUI's worker owns one). A frame is known by its path, size and
+// time of writing; a pair by its two frames. A pair's result depends on its two frames alone, so an alignment that
+// finds its frames and pairs here gives the transforms a fresh one gives, bit for bit, and measures only what is
+// new: after frames are dropped, the pairs across the gaps. The rolling-shutter shifts of a pair are measured
+// against the solved transforms and are kept with them: they are used again when the solve came out the same
+// (the same frames), measured again otherwise.
+struct AlignMemo {
+    struct Frame { std::vector<float> luma, rows, dust; double sharp = 0; };
+    struct Rs { std::complex<double> z, t; int bands = 0; BandShift b; };
+    std::string basis;                                   // the frames' size, the align grid and the dust map all of it was measured with
+    std::unordered_map<std::string, Frame> frames;
+    std::map<std::pair<std::string, std::string>, PairResult> pairs;
+    std::map<std::pair<std::string, std::string>, Rs> rs;
+    void clear() { basis.clear(); frames.clear(); pairs.clear(); rs.clear(); }
+};
+
 struct AlignOptions {
     std::filesystem::path dir;
     std::vector<std::filesystem::path> paths;   // the frames; empty = every TIFF in dir starting with prefix
@@ -437,6 +455,8 @@ struct AlignOptions {
     bool lock_scale = false;
     double um_per_px = 0;             // 0 = unknown; negative = -FOV in mm, resolved once the width is known
     FrameCache* cache = nullptr;      // resident frames (pass 0 fills it); null = stream from disk
+    std::vector<std::filesystem::path> cache_also;   // frames the cache keeps beside the job's (a check leaves the last render's resident)
+    AlignMemo* memo = nullptr;        // what earlier alignments measured on these files; null = measure everything
     std::shared_ptr<const DustFix> dust;   // the dust map's correction: the alignment reads the frames without their dust too
     // rolling shutter (FINDINGS 51): the row bands per frame whose shift is solved against the neighbours (0 = off),
     // and the row-frequency range (cycles per frame height) taken as LED flicker in the brightness profiles
@@ -469,6 +489,10 @@ struct AlignOut {
     int band_peak_cycles = 0;
     std::shared_ptr<const DustFix> dust;   // the dust map with its depths measured on the frames (null without a dust map)
     double band_peak_power = 0, band_median_pct = 0, rs_median_px = 0;
+    // each frame's sharpness: the mean squared Laplacian of its luma as read (the fusion's focus energy, FINDINGS 49,
+    // without the warp and the crop), for the soft flag before any render (frame_sharpness). Empty when not measured
+    std::vector<double> sharp;
+    int memo_frames = 0, memo_pairs = 0;   // the frames and pairs taken from AlignOptions::memo
 };
 int run_align(AlignOptions& ao, AlignOut& A);
 void write_report(const AlignOptions& ao, const AlignOut& A, const std::filesystem::path& od);
@@ -485,6 +509,9 @@ struct JobOptions {
                                       // across runs); null = one for this job when stack.cache_frames is set
 };
 int run_job(JobOptions& jo, AlignOut& A, Hooks hooks);
+// the alignment of a job alone (the GUI's Check frames): the frames' shifts, warps and sharpness without a render;
+// nothing is written. With jo.align.memo set, the render that follows measures only what the check did not
+int run_check(JobOptions& jo, AlignOut& A, Hooks hooks);
 // the GUI's sweep: align the frames as run_job does (report.json + list.txt into out_dir), then run_sweep over them
 int run_sweep_job(JobOptions& jo, const std::vector<SweepVariant>& variants, const std::string& out_dir, AlignOut& A, Hooks hooks);
 

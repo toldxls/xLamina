@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -3143,18 +3144,31 @@ static void banding_fit(const std::vector<float>& rows_all, int N, int H, const 
 // shifts of all pairs are chained per band into one offset per frame (chain_offsets, the stack's mean held at 0):
 // the frame's displacement at that band of rows relative to the rigid model, in full-res px.
 static int rolling_shutter_pass(const std::vector<float>& luma_stack, int N, int w, int h, double fx, double fy,
-                                const std::vector<int>& devs, const AlignOptions& ao, AlignOut& A) {
+                                const std::vector<int>& devs, const AlignOptions& ao, AlignOut& A,
+                                const std::vector<std::string>& ids, AlignMemo* memo) {
     const int NB = ao.rs_bands;
     std::vector<std::pair<int, int>> pairs;
     for (int i = 0; i + 1 < N; ++i) pairs.push_back({i, i + 1});
     for (int i = 0; i + 2 < N; ++i) pairs.push_back({i, i + 2});
     std::sort(pairs.begin(), pairs.end());   // a device's chunk walks the stack in order: its level cache serves neighbouring pairs
     std::vector<BandShift> res(pairs.size());
+    // each pair's similarity from the solve; a pair measured before with these very numbers is not measured again
+    std::vector<std::complex<double>> zs(pairs.size()), ts(pairs.size());
+    std::vector<char> have(pairs.size(), 0);
+    size_t n_have = 0;
+    for (size_t e = 0; e < pairs.size(); ++e) {
+        auto [i, j] = pairs[e];
+        zs[e] = A.G.z[j] / A.G.z[i];
+        ts[e] = A.G.t[j] - zs[e] * A.G.t[i];
+        if (!memo || ids[i].empty() || ids[j].empty()) continue;
+        auto it = memo->rs.find({ids[i], ids[j]});
+        if (it != memo->rs.end() && it->second.bands == NB && it->second.z == zs[e] && it->second.t == ts[e]) { res[e] = it->second.b; have[e] = 1; ++n_have; }
+    }
     const int nd = (int)devs.size();
     std::vector<std::thread> workers;
     std::vector<std::string> errs(nd);
     auto t0 = std::chrono::steady_clock::now();
-    for (int r = 0; r < nd; ++r)
+    for (int r = 0; r < nd && n_have < pairs.size(); ++r)
         workers.emplace_back([&, r] {
             const int d = devs[r];
             try {
@@ -3181,8 +3195,9 @@ static int rolling_shutter_pass(const std::vector<float>& luma_stack, int N, int
                 const size_t e0 = pairs.size() * r / nd, e1 = pairs.size() * (r + 1) / nd;
                 for (size_t e = e0; e < e1; ++e) {
                     if (ao.hooks.cancelled()) break;
+                    if (have[e]) continue;
                     auto [i, j] = pairs[e];
-                    std::complex<double> zij = A.G.z[j] / A.G.z[i], tij = A.G.t[j] - zij * A.G.t[i];
+                    const std::complex<double> zij = zs[e], tij = ts[e];
                     const AlignPyramid::Level& Li = get(i);
                     const AlignPyramid::Level& Lj = get(j);
                     res[e] = band_shifts(Li, Lj, zij, tij, NB, wk, s);
@@ -3196,6 +3211,11 @@ static int rolling_shutter_pass(const std::vector<float>& luma_stack, int N, int
     for (auto& t : workers) t.join();
     for (int r = 0; r < nd; ++r) if (!errs[r].empty()) { logf("GPU %d: rolling shutter: %s\n", devs[r], errs[r].c_str()); return 1; }
     if (ao.hooks.cancelled()) return 3;
+    if (memo)
+        for (size_t e = 0; e < pairs.size(); ++e) {
+            auto [i, j] = pairs[e];
+            if (!have[e] && !ids[i].empty() && !ids[j].empty()) memo->rs[{ids[i], ids[j]}] = AlignMemo::Rs{zs[e], ts[e], NB, res[e]};
+        }
     A.rs_bands = NB;
     A.rs_dx.assign((size_t)N * NB, 0.f);
     A.rs_dy.assign((size_t)N * NB, 0.f);
@@ -3248,8 +3268,9 @@ static int rolling_shutter_pass(const std::vector<float>& luma_stack, int N, int
     int worst = (int)(std::max_element(sp.begin(), sp.end()) - sp.begin());
     std::nth_element(sp.begin(), sp.begin() + N / 2, sp.end());
     A.rs_median_px = sp[N / 2];
-    logf("  rolling shutter: %zu pairs x %d bands (%d usable) in %.2f s; band-to-band displacement median %.2f px, largest %.2f px (%s)\n",
-         pairs.size(), NB, used, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), A.rs_median_px,
+    logf("  rolling shutter: %zu pairs x %d bands (%d usable) in %.2f s%s; band-to-band displacement median %.2f px, largest %.2f px (%s)\n",
+         pairs.size(), NB, used, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+         n_have ? (" (" + std::to_string(n_have) + " measured before)").c_str() : "", A.rs_median_px,
          A.rs_px[worst], A.paths[worst].filename().string().c_str());
     return 0;
 }
@@ -3278,6 +3299,18 @@ static void apply_row_fixes(StackOptions& so, const AlignOut& A) {
             }
         logf("  rolling shutter correction: each frame's row offsets go into its warps\n");
     }
+}
+
+// a frame as the memo knows it: its path, size and time of writing (empty: the file cannot be asked, so it is not kept)
+static std::string frame_id(const fs::path& p) {
+    std::error_code ec;
+    const auto sz = fs::file_size(p, ec);
+    if (ec) return {};
+    const auto tm = fs::last_write_time(p, ec);
+    if (ec) return {};
+    const std::wstring& n = p.native();
+    std::string id(reinterpret_cast<const char*>(n.data()), n.size() * sizeof(wchar_t));
+    return id + "|" + std::to_string(sz) + "|" + std::to_string(tm.time_since_epoch().count());
 }
 
 int run_align(AlignOptions& ao, AlignOut& A) {
@@ -3390,43 +3423,91 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     // ---- pass 0: luma at the align scale, for every frame, to the host
     std::vector<float> luma_stack((size_t)N * w * h);
     std::vector<float> rows_all((size_t)N * H);   // each frame's row-mean luma at full resolution (banding, FINDINGS 51)
-    {
+    const size_t dn = ao.dust && ao.dust->w == W && ao.dust->h == H ? ao.dust->px.size() : 0;
+    if (ao.dust && !ao.dust->px.empty() && !dn)
+        logf("dust map %s is %d x %d, the frames are %d x %d: it is not applied", ao.dust->name.c_str(), ao.dust->w, ao.dust->h, W, H);
+    std::vector<float> dust_ratios(dn * (size_t)N, 1.f);
+    std::vector<double> sharp(N, 0.0);   // each frame's mean squared Laplacian (the soft flag before a render)
+    // ---- what earlier runs measured on these very files (AlignMemo): those frames are not read again
+    AlignMemo* memo = pairs_sel.empty() ? ao.memo : nullptr;
+    const size_t kMemoBytes = (size_t)6 << 30;   // of reduced luma; a stack past that is measured whole every time
+    if (memo && (size_t)N * w * h * sizeof(float) > kMemoBytes) { memo->clear(); memo = nullptr; }
+    std::vector<std::string> ids(N);
+    std::vector<int> todo;               // the frames to read
+    if (memo) {
+        std::string basis = std::to_string(W) + "x" + std::to_string(H) + ">" + std::to_string(w) + "x" + std::to_string(h);
+        if (dn) basis += "|dust " + ao.dust->name + " " + std::to_string(dn) + " " + std::to_string(ao.dust->spots) + " " + std::to_string(ao.dust->darker) + " " + std::to_string(ao.dust->margin);
+        if (memo->basis != basis) { memo->clear(); memo->basis = basis; }
+        bool any = false;
+        for (int k = 0; k < N; ++k) { ids[k] = frame_id(paths[k]); any = any || (!ids[k].empty() && memo->frames.count(ids[k])); }
+        if (!any) { memo->clear(); memo->basis = basis; }   // another stack: the last one's measurements go
+        for (int k = 0; k < N; ++k) {
+            auto it = ids[k].empty() ? memo->frames.end() : memo->frames.find(ids[k]);
+            if (it == memo->frames.end() || it->second.luma.size() != (size_t)w * h || it->second.rows.size() != (size_t)H || it->second.dust.size() != dn) { todo.push_back(k); continue; }
+            memcpy(luma_stack.data() + (size_t)k * w * h, it->second.luma.data(), (size_t)w * h * sizeof(float));
+            memcpy(rows_all.data() + (size_t)k * H, it->second.rows.data(), (size_t)H * sizeof(float));
+            if (dn) memcpy(dust_ratios.data() + (size_t)k * dn, it->second.dust.data(), dn * sizeof(float));
+            sharp[k] = it->second.sharp;
+        }
+    } else {
+        for (int k = 0; k < N; ++k) todo.push_back(k);
+    }
+    A.memo_frames = N - (int)todo.size();
+    if (todo.empty()) {
+        logf("align: %d frames %dx%d: all measured before, none read\n", N, W, H);
+    } else {
+        std::vector<fs::path> todo_paths;
+        for (int k : todo) todo_paths.push_back(paths[k]);
         struct Slot { float *d_rgb = nullptr, *d_y = nullptr, *d_small = nullptr, *d_rows = nullptr, *d_dust = nullptr; AreaResizer rz; ViewRing fp; };
         std::vector<std::vector<Slot>> slots(ndev);
         // the dust map (dust.h): this pass measures how deep each speck's shadow is in every frame; the correction made
         // from that goes into the passes that follow. The alignment itself reads the frames as they are.
         std::vector<DevDustProbe> dd(ndev);
-        const size_t dn = ao.dust && ao.dust->w == W && ao.dust->h == H ? ao.dust->px.size() : 0;
-        if (ao.dust && !ao.dust->px.empty() && !dn)
-            logf("dust map %s is %d x %d, the frames are %d x %d: it is not applied", ao.dust->name.c_str(), ao.dust->w, ao.dust->h, W, H);
-        std::vector<float> dust_ratios(dn * (size_t)N, 1.f);
+        std::vector<DevGaussian> g08(ndev);            // the sharpness measure's blur ...
+        std::vector<double*> d_sharp(ndev, nullptr);   // ... and each card's sums of the measure, per frame
         StreamerOptions opt;
         opt.devices = devs;
         opt.streams_per_gpu = 3;
         opt.readers = readers;
         opt.cancel = hooks.cancel;
         opt.cache = ao.cache;
+        int resident = 0;   // this job's frames in the cache
         if (ao.cache) {
-            ready_cache(ao.cache, paths, devs);
-            logf("frames resident in host memory: %d of %d, budget %.1f GB\n", ao.cache->count(), N, ao.cache->budget() / 1e9);
+            if (ao.cache_also.empty()) ready_cache(ao.cache, paths, devs);
+            else {
+                std::vector<fs::path> keep = paths;
+                std::set<std::wstring> have;
+                for (auto& p : paths) have.insert(p.native());
+                for (auto& p : ao.cache_also) if (have.insert(p.native()).second) keep.push_back(p);
+                ready_cache(ao.cache, keep, devs);
+            }
+            resident = ao.cache->count();
+            if (!ao.cache_also.empty()) {   // (the cache holds other frames too: this job's are counted)
+                resident = 0;
+                for (auto& q : paths) if (ao.cache->find(q)) ++resident;
+            }
+            logf("frames resident in host memory: %d of %d, budget %.1f GB\n", resident, N, ao.cache->budget() / 1e9);
         }
         // the stage's name tells the front end whether this pass reads the disk or only converts resident frames
         // (0.6.25: with the frames read while the folder's thumbnails loaded, "reading" looked like a second read)
-        const char* stage_name = ao.cache && ao.cache->count() >= N ? "frames from memory" : "reading frames";
+        const char* stage_name = ao.cache && resident >= N ? "frames from memory" : "reading frames";
         std::atomic<int> done{0};
         // the slots go on every way out before the end of the pass (a card out of memory part-way through them)
         struct Tidy {
-            std::vector<std::vector<Slot>>& slots; const std::vector<int>& devs; std::vector<DevDustProbe>& dd; bool done = false;
+            std::vector<std::vector<Slot>>& slots; const std::vector<int>& devs; std::vector<DevDustProbe>& dd; bool done;
+            std::vector<DevGaussian>& g08; std::vector<double*>& d_sharp;
             ~Tidy() {
                 if (done) return;
                 for (int d : devs) {
                     if (cudaSetDevice(d) != cudaSuccess) continue;
                     for (auto& S : slots[d]) { cudaFree(S.d_rgb); cudaFree(S.d_y); cudaFree(S.d_small); cudaFree(S.d_rows); cudaFree(S.d_dust); S.rz.free(); S.fp.free(); }
                     dd[d].free();
+                    g08[d].free();
+                    cudaFree(d_sharp[d]);
                 }
                 cudaGetLastError();
             }
-        } tidy{slots, devs, dd};
+        } tidy{slots, devs, dd, false, g08, d_sharp};
         // slots by the memory each card has free: a frame as float RGB and its luma per slot (16 bytes a pixel) beside
         // the streamer's copy of the file (up to 6). Three were taken whatever the card and the frame size, which a
         // 4 to 8 GB card with 60 to 100 Mpx frames does not hold.
@@ -3448,6 +3529,9 @@ int run_align(AlignOptions& ao, AlignOut& A) {
             const int d = devs[di];
             CK(cudaSetDevice(d));
             dd[d].upload(ao.dust.get(), W, H);
+            g08[d].build(0.8);
+            CK(cudaMalloc(&d_sharp[d], (size_t)N * sizeof(double)));
+            CK(cudaMemset(d_sharp[d], 0, (size_t)N * sizeof(double)));
             slots[d].resize(opt.streams_by_device[di]);
             for (auto& S : slots[d]) {
                 CK(cudaMalloc(&S.d_rgb, (size_t)W * H * 3 * sizeof(float)));
@@ -3460,44 +3544,88 @@ int run_align(AlignOptions& ao, AlignOut& A) {
             }
         }
         auto on_frame = [&](const DeviceFrame& f) {
+            const int k = todo[f.k];   // the frame's place in the stack (f.k: its place among the frames read)
             auto& S = slots[f.dev][f.slot];
             for (auto& o : slots[f.dev]) o.fp.tryFlush(hooks);
-            const bool view = view_due(hooks, S.fp, f.k);
+            const bool view = view_due(hooks, S.fp, k);
             S.fp.guard(f.stream);
             convert_to_rgb_f32(f.d_pixels(), *f.info, S.d_rgb, nullptr, f.stream);
             if (dn) {   // each speck's shadow in this frame, against its surroundings
                 dd[f.dev].measure(S.d_rgb, S.d_dust, f.stream);
-                cudaMemcpyAsync(dust_ratios.data() + (size_t)f.k * dn, S.d_dust, dn * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
+                cudaMemcpyAsync(dust_ratios.data() + (size_t)k * dn, S.d_dust, dn * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
             }
-            if (view) enqueue_view(hooks, S.fp, f.stream, f.k, S.d_rgb, W, H);   // the frame as read (unaligned); delivered at the slot's next turn
+            if (view) enqueue_view(hooks, S.fp, f.stream, k, S.d_rgb, W, H);   // the frame as read (unaligned); delivered at the slot's next turn
             luma(S.d_rgb, S.d_y, (size_t)W * H, f.stream);
             S.rz.run(S.d_y, S.d_small, 1, f.stream);
-            cudaMemcpyAsync(luma_stack.data() + (size_t)f.k * w * h, S.d_small, (size_t)w * h * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
+            cudaMemcpyAsync(luma_stack.data() + (size_t)k * w * h, S.d_small, (size_t)w * h * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
             row_mean(S.d_y, W, H, S.d_rows, f.stream);
-            cudaMemcpyAsync(rows_all.data() + (size_t)f.k * H, S.d_rows, (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
-            if (hooks.progress) hooks.progress(stage_name, (double)(++done) / N);
+            cudaMemcpyAsync(rows_all.data() + (size_t)k * H, S.d_rows, (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, f.stream);
+            // the frame's sharpness: blur 0.8 -> Laplacian^2, summed (the fusion's focus measure; the RGB planes are
+            // free by now: everything that reads them is ahead on this stream)
+            float *sa = S.d_rgb, *sb = S.d_rgb + (size_t)W * H;
+            gaussian_blur(S.d_y, sa, sb, W, H, g08[f.dev], f.stream);
+            laplacian3_sq(sa, sb, W, H, f.stream);
+            fold_energy_add(sb, (size_t)W * H, d_sharp[f.dev] + k, f.stream);
+            if (hooks.progress) hooks.progress(stage_name, (double)(N - (int)todo.size() + (int)(++done)) / (double)N);   // (the frames the memo holds count as read)
         };
-        StreamerStats st = stream_frames(paths, opt, on_frame);
+        StreamerStats st = stream_frames(todo_paths, opt, on_frame);
         for (auto& e : st.errors) logf("  error: %s\n", e.c_str());
         for (int d : devs) {
             CK(cudaSetDevice(d));
             CK(cudaDeviceSynchronize());
             for (auto& S : slots[d]) { S.fp.flush(hooks); cudaFree(S.d_rgb); cudaFree(S.d_y); cudaFree(S.d_small); cudaFree(S.d_rows); cudaFree(S.d_dust); S.rz.free(); S.fp.free(); }
             dd[d].free();
+            {   // every frame was read on one card: the sums add up across the cards (0 elsewhere)
+                std::vector<double> e(N);
+                CK(cudaMemcpy(e.data(), d_sharp[d], (size_t)N * sizeof(double), cudaMemcpyDeviceToHost));
+                for (int k = 0; k < N; ++k) sharp[k] += e[k] / ((double)W * H);
+            }
+            cudaFree(d_sharp[d]);
+            d_sharp[d] = nullptr;
+            g08[d].free();
         }
         tidy.done = true;
         // a frame that could not be read has no luma: the alignment of zeros ended much later as "no usable pair",
         // or went through on garbage. The pass's errors end the job here, with the file named.
         if (!hooks.cancelled()) if (int r = stream_fail(st)) return r;
-        if (dn && !hooks.cancelled()) {
-            A.dust = calibrate_dust(*ao.dust, dust_ratios, N);
-            logf("dust map: measured on the %d frames: %zu pixels brightened, %zu filled in; the deepest shadow keeps %.0f %% of the light (%.0f %% in the map)\n",
-                 N, A.dust->idx.size(), A.dust->heal.size(), 100.0 * A.dust->deepest, 100.0 * A.dust->map_deepest);
-        }
-        logf("align: %d frames %dx%d -> luma %dx%d in %.2f s%s\n", N, W, H, w, h, st.seconds, source_note(st).c_str());
+        logf("align: %d frames %dx%d -> luma %dx%d in %.2f s%s%s\n", (int)todo.size(), W, H, w, h, st.seconds, source_note(st).c_str(),
+             A.memo_frames ? ("; " + std::to_string(A.memo_frames) + " more measured before").c_str() : "");
         if (getenv("STACKER_MEM_DEBUG"))
             for (int d : devs) { size_t fr, tot; cudaSetDevice(d); cudaMemGetInfo(&fr, &tot); logf("  [mem] GPU %d after pass 0: %.2f GB free", d, fr / 1e9); }
         if (hooks.cancelled()) return 3;
+    }
+    if (memo) {
+        // the memo is a convenience: when the PC's memory is short for it (the frames resident beside it, another
+        // program), it is given up and the job goes on as it would without one
+        const size_t need = todo.size() * ((size_t)w * h + H + dn) * sizeof(float);
+        const size_t free_now = host_memory_free();
+        if (free_now && free_now < need + ((size_t)8 << 30)) {   // (8 GB: what the frame cache leaves the job at the least)
+            logf("  the alignment's measurements are not kept for the next run (%.1f GB of memory free)\n", free_now / 1e9);
+            memo->clear();
+            memo = nullptr;
+        }
+    }
+    if (memo) {
+        try {
+            for (int k : todo) {
+                if (ids[k].empty()) continue;
+                AlignMemo::Frame& F = memo->frames[ids[k]];
+                F.luma.assign(luma_stack.begin() + (size_t)k * w * h, luma_stack.begin() + (size_t)(k + 1) * w * h);
+                F.rows.assign(rows_all.begin() + (size_t)k * H, rows_all.begin() + (size_t)(k + 1) * H);
+                F.dust.assign(dust_ratios.begin() + (size_t)k * dn, dust_ratios.begin() + (size_t)(k + 1) * dn);
+                F.sharp = sharp[k];
+            }
+        } catch (const std::bad_alloc&) {
+            logf("  the alignment's measurements are not kept for the next run (no memory for them)\n");
+            memo->clear();
+            memo = nullptr;
+        }
+    }
+    A.sharp = sharp;
+    if (dn) {
+        A.dust = calibrate_dust(*ao.dust, dust_ratios, N);
+        logf("dust map: measured on the %d frames: %zu pixels brightened, %zu filled in; the deepest shadow keeps %.0f %% of the light (%.0f %% in the map)\n",
+             N, A.dust->idx.size(), A.dust->heal.size(), 100.0 * A.dust->deepest, 100.0 * A.dust->map_deepest);
     }
 
     banding_fit(rows_all, N, H, ao, A);
@@ -3519,6 +3647,16 @@ int run_align(AlignOptions& ao, AlignOut& A) {
         }
     }
     std::vector<PairResult> results(pairs.size());
+    std::vector<int> todo_pairs;   // the pairs to measure: all but those the memo holds
+    for (int e = 0; e < (int)pairs.size(); ++e) {
+        auto [i, j] = pairs[e];
+        if (memo && i >= 0 && j >= 0 && i < N && j < N && !ids[i].empty() && !ids[j].empty()) {
+            auto it = memo->pairs.find({ids[i], ids[j]});
+            if (it != memo->pairs.end()) { results[e] = it->second; results[e].i = i; results[e].j = j; continue; }
+        }
+        todo_pairs.push_back(e);
+    }
+    A.memo_pairs = (int)(pairs.size() - todo_pairs.size());
     std::atomic<int> next{0}, pairs_done{0};
     auto t_pairs = std::chrono::steady_clock::now();
     const int T = std::max(1, ao.pair_threads);
@@ -3549,7 +3687,7 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     std::vector<std::atomic<int>> per_dev(ndev);
     for (auto& c : per_dev) c = 0;
     for (int d : devs)
-        for (int t = 0; t < T; ++t)
+        for (int t = 0; t < T && !todo_pairs.empty(); ++t)
             workers.emplace_back([&, d, t] {
                 PyrCache& C = caches[d];
                 try {
@@ -3601,15 +3739,16 @@ int run_align(AlignOptions& ao, AlignOut& A) {
                     };
                     AlignParams ap;
                     for (;;) {
-                        int e = next++;
-                        if (e >= (int)pairs.size() || hooks.cancelled()) break;
+                        const int q = next++;
+                        if (q >= (int)todo_pairs.size() || hooks.cancelled()) break;
+                        const int e = todo_pairs[q];
                         auto [i, j] = pairs[e];
                         AlignPyramid& Pi = get(i);
                         AlignPyramid& Pj = get(j);
                         results[e] = align_pair(Pi, Pj, i, j, wk, ap, s);
                         release(i);
                         release(j);
-                        if (hooks.progress) hooks.progress("aligning pairs", (double)(++pairs_done) / (double)pairs.size());
+                        if (hooks.progress) hooks.progress("aligning pairs", (double)(++pairs_done) / (double)todo_pairs.size());
                         ++per_dev[d];
                     }
                     wk.free();
@@ -3637,9 +3776,15 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     {
         std::string split;
         for (int d : devs) split += (d == devs[0] ? "; GPU " : ", GPU ") + std::to_string(d) + " " + std::to_string(per_dev[d].load());
-        logf("  %zu pairs in %.2f s (%.1f ms/pair, %d in flight per GPU)%s", pairs.size(), secs, 1000 * secs / pairs.size(), T, split.c_str());
+        logf("  %zu pairs in %.2f s (%.1f ms/pair, %d in flight per GPU)%s%s", todo_pairs.size(), secs, 1000 * secs / std::max<size_t>(1, todo_pairs.size()), T, split.c_str(),
+             A.memo_pairs ? ("; " + std::to_string(A.memo_pairs) + " more measured before").c_str() : "");
     }
     if (hooks.cancelled()) return 3;
+    if (memo)
+        for (int e : todo_pairs) {
+            auto [i, j] = pairs[e];
+            if (!ids[i].empty() && !ids[j].empty()) memo->pairs[{ids[i], ids[j]}] = results[e];
+        }
     if (!pairs_sel.empty()) {   // per-pair dump for validation
         fs::create_directories(out);
         fs::path od(out);
@@ -3682,7 +3827,7 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     A.T.resize(N);
     for (int k = 0; k < N; ++k) A.T[k] = {zr[k].real(), zr[k].imag(), tr[k].real(), tr[k].imag()};
     if (ao.rs_bands > 0 && N >= 3) {
-        if (int r = rolling_shutter_pass(luma_stack, N, w, h, fx, fy, devs, ao, A)) return r;
+        if (int r = rolling_shutter_pass(luma_stack, N, w, h, fx, fy, devs, ao, A, ids, memo)) return r;
         if (hooks.cancelled()) return 3;
     }
     if (ao.um_per_px < 0) ao.um_per_px = -ao.um_per_px * 1000.0 / W;   // from --fov-mm
@@ -3690,6 +3835,13 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     logf("  solve: %d/%d pairs usable, %d outliers, ncc min %.4f median %.4f; ref #%d; native crop %dx%d (L%d R%d T%d B%d); scale spread %.3f%%%s; %.2f s\n",
            A.G.pairs_used, A.G.pairs_total, A.G.outliers, A.G.ncc_min, A.G.ncc_median, A.ref, A.rect[2] - A.rect[0] + 1, A.rect[3] - A.rect[1] + 1,
            A.rect[0], W - 1 - A.rect[2], A.rect[1], H - 1 - A.rect[3], 100 * (A.smax / A.smin - 1), ao.lock_scale ? " (scale locked)" : "", A.seconds);
+    if (memo && memo->frames.size() * (size_t)w * h * sizeof(float) > kMemoBytes) {   // frames of earlier lists that are not in this one go
+        std::unordered_map<std::string, int> now;
+        for (const std::string& id : ids) if (!id.empty()) now[id] = 1;
+        for (auto it = memo->frames.begin(); it != memo->frames.end();) it = now.count(it->first) ? std::next(it) : memo->frames.erase(it);
+        for (auto it = memo->pairs.begin(); it != memo->pairs.end();) it = now.count(it->first.first) && now.count(it->first.second) ? std::next(it) : memo->pairs.erase(it);
+        for (auto it = memo->rs.begin(); it != memo->rs.end();) it = now.count(it->first.first) && now.count(it->first.second) ? std::next(it) : memo->rs.erase(it);
+    }
     return 0;
 }
 
@@ -3807,6 +3959,22 @@ int run_job(JobOptions& jo, AlignOut& A, Hooks hooks) {
     if (so.write_outputs) write_report(ao, A, out);
     logf("run: %zu frames aligned and stacked in %.2f s -> %s", A.paths.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count(), out.c_str());
+    return 0;
+}
+
+int run_check(JobOptions& jo, AlignOut& A, Hooks hooks) {
+    AlignOptions& ao = jo.align;
+    if (ao.devs.empty()) ao.devs = jo.stack.po.opt.devices;
+    ao.out.clear();
+    ao.pairs_sel.clear();
+    ao.hooks = hooks;
+    ao.cache = jo.stack.cache_frames ? jo.cache : nullptr;   // the caller's resident frames; without them the files are read and let go
+    ao.max_frames = 0;                                       // (the limit is the fusion's)
+    ao.dust = use_dust(jo, ao);
+    auto t_all = std::chrono::steady_clock::now();
+    if (int r = run_align(ao, A)) return r;
+    logf("check: %zu frames aligned in %.2f s; nothing rendered or written", A.paths.size(),
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
     return 0;
 }
 

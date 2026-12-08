@@ -62,6 +62,7 @@ struct JobResultData {
     QString error;        // the first error line of the job's log
     double seconds = 0;   // wall time of the whole job (alignment + fusion + writing)
     bool sweep = false;   // a sweep (outDir holds sweep.json and the variants), not a render: `result` is empty
+    bool check = false;   // Check frames: the alignment alone (`align`), nothing rendered: `result` is empty
     int variants = 0;
     QString settingsTag;  // the render's finish time, settings and output FOV for the Save dialog's file names
                           // ("2026-11-08_14-15-27_bicubic_s2_c32_b0_1.49mm"), set by the main window
@@ -87,7 +88,11 @@ public:
     ~Worker() override;
     bool running() const { return running_; }
     // live views at 1/liveDown of the output; quiet = no previews or frame views at all (the benchmark)
-    void start(const stackcore::JobOptions& jo, int liveDown = 6, bool quiet = false);
+    // memo: the alignment takes what earlier ones measured on these files and measures the rest (false: the benchmark,
+    // which times a whole alignment)
+    void start(const stackcore::JobOptions& jo, int liveDown = 6, bool quiet = false, bool memo = true);
+    // the alignment alone (run_check), without live views; finished() carries check = true
+    void startCheck(const stackcore::JobOptions& jo);
     // a sweep: align as a render would, then a B per variant into outDir (run_sweep_job); finished() carries sweep = true
     void startSweep(const stackcore::JobOptions& jo, const std::vector<stackcore::SweepVariant>& variants, const QString& outDir, int liveDown = 6);
     // regions of job->render rendered again (run_region), without live views; finished() carries `regions` = job
@@ -96,6 +101,7 @@ public:
     void startComposite(const stackcore::JobOptions& jo, std::shared_ptr<CompositeJobData> job);
     void cancel() { cancel_.store(true); }
     void releaseCache();                                 // frees the resident frames (when the cache is turned off)
+    void forgetAlignment() { if (!running_) memo_.clear(); }   // another stack is opened: the last one's measurements go
     bool resident(const QStringList& files);             // true when every file is pinned in the cache already
     // the folder's frames become the cache's set and the budget is taken from the machine's free memory, so the
     // thumbnail loader can fill it (0.6.24: the frames are read once, while the thumbnails load)
@@ -130,6 +136,7 @@ private:
     std::shared_ptr<ViewPool> viewPool_ = std::make_shared<ViewPool>();
     bool running_ = false;
     stackcore::FrameCache cache_;   // the stack stays pinned in host memory between runs (FINDINGS 26)
+    stackcore::AlignMemo memo_;     // what the alignments measured: a check, then renders, measure each frame and pair once
 };
 
 // Reads the frames one by one on a thread and emits a thumbnail of each. With a frame cache set, each frame is

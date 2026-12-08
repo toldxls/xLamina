@@ -58,6 +58,10 @@ public:
     // with an odd number of fields over six (an outline, strength last), image px, separated by ';'
     void testRegions(const QString& spec, const QString& dir);
     void testSweep(bool afterRender);   // developer aid (--sweep-test): a sweep of two variants without the dialog, then quit
+    // developer aid (--check-test FILE): the steps in XLAMINA_CHECK_STEPS run one after the other, each when the job
+    // before it has ended; every step's stage line, flags and B.tif's hash into FILE. Steps, separated by ';': check,
+    // render, drop, tickall, untick,NAME..., cancel,MS (pressed MS into the next job), forget (the kept measurements dropped)
+    void testCheck(const QString& file);
     void testZoom(double z);            // developer aid (--zoom-test Z): the main view at zoom Z some seconds into a job
     // developer aid (--quit-after): the stage line, the status bar, the frames ticked, the geometry report's first line
     QString testStage() const;
@@ -72,6 +76,7 @@ protected:
 
 public slots:
     void render();
+    void checkFrames();   // the alignment alone: the list's flags (shifted, soft, warped) without a render
 
 private slots:
     void chooseFolder();
@@ -158,7 +163,10 @@ private:
     void setStage(const QString& text);   // the stage text, drawn inside the progress bar
     // the frame list's per-frame lines: the wobble (shift from the previous frame, alignment) and, when the render ran
     // pass 1, the sharpness (focus energy against the neighbours', StackOptions::Result::frame_energy); outliers flagged
-    void labelWobble(const stackcore::AlignOut& A, const stackcore::StackOptions::Result* R = nullptr);
+    // rows: the rows A's frames are (null: the last render's, jobItems_). Without R the sharpness is the alignment's own
+    // (AlignOut::sharp: Check frames)
+    void framesUnusable(const JobResultData& d, const QList<QListWidgetItem*>& items, bool check);   // names, unticks and greys them
+    void labelWobble(const stackcore::AlignOut& A, const stackcore::StackOptions::Result* R = nullptr, const QList<QListWidgetItem*>* rows = nullptr);
     void setBusy(bool busy);
     void setStatusGeometry(const JobResultData& d);
     void setTheme(const QString& theme);
@@ -197,6 +205,8 @@ private:
     // rows carry the frame index (into frames_) in Qt::UserRole, -1 for files left out; the list order is
     // the stack order and a frame may be listed more than once, so jobs refer to rows, not frames
     QList<QListWidgetItem*> jobItems_;     // the rows of the current / last render, in stack order
+    QList<QListWidgetItem*> checkItems_;   // the rows of the running / last Check frames (the last render keeps jobItems_)
+    bool checking_ = false;                // a Check frames job is running (the status line counts its rows)
     // what buildJob made of the list and the panel: the rows and the file tag become the job's (jobItems_, jobTag_)
     // only when a render or a sweep starts. A job that was built and not run (the sweep dialog cancelled, the
     // benchmark, a composite) left the last render's flags and labels pointing at other rows
@@ -253,6 +263,7 @@ private:
     QAction* dropShifted_ = nullptr;
     QAction* dropSoft_ = nullptr;
     QAction* dropWarped_ = nullptr;   // the rolling-shutter outliers (FINDINGS 51)
+    QAction* checkAct_ = nullptr;     // Check frames
     QAction* saveAct_ = nullptr;
     QAction* openOutAct_ = nullptr;
     QAction* renderAct_ = nullptr;
@@ -283,6 +294,7 @@ private:
     QComboBox* liveRes_ = nullptr;
     QComboBox* interp_ = nullptr;      // the warp's resampling filter (Grid::interp)
     std::shared_ptr<JobResultData> result_;
+    std::shared_ptr<JobResultData> check_;   // the last Check frames, while the list shows its flags (a render's labels take its place)
     QString jobTag_;                   // the running render's settings for file names (interpolation, smoothing, radii)
     QMap<QString, QImage> cache_;          // 8-bit versions of outputs and previews
     QMap<QString, QImage> compare_;        // comparison images by tab name; they survive renders

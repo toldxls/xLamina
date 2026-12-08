@@ -74,4 +74,7 @@ private:
     std::atomic<size_t> last_bytes_{0};
 };
 
+// the PC's memory that is free now, bytes (0 when it cannot be asked)
+size_t host_memory_free();
+
 }  // namespace stackcore

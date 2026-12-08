@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     app.setWindowIcon(icon);
     applyTheme(appSettings().value("ui/theme", "dark").toString());
     for (int i = 1; i < argc; ++i)   // the unattended runs keep every window off the screen
-        if (const QString a = QString::fromLocal8Bit(argv[i]); a == "--manual" || a == "--regions" || a == "--sweep-test" || a == "--auto-boxes") { ManualShots::keepOffScreen(); break; }
+        if (const QString a = QString::fromLocal8Bit(argv[i]); a == "--manual" || a == "--regions" || a == "--sweep-test" || a == "--auto-boxes" || a == "--check-test") { ManualShots::keepOffScreen(); break; }
     for (int i = 1; i + 1 < argc; ++i)
         if (QString::fromLocal8Bit(argv[i]) == "--report") {   // the report Help > Report a problem saves, into DIR, with no window
             QString why;
@@ -119,6 +119,7 @@ int main(int argc, char** argv) {
     QStringList batchDirs, positional;
     QString folder, shots, bench, updatedFrom, hover, manual, report, regions, regionsOut, autoBoxes, autoClick;
     double every = 3, renderIn = -1, zoomTest = 0, quitAfter = 0;
+    QString checkTest;
     for (int i = 1; i < argc; ++i) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--batch") { for (++i; i < argc; ++i) batchDirs << QString::fromLocal8Bit(argv[i]); break; }
@@ -127,6 +128,7 @@ int main(int argc, char** argv) {
         else if (a == "--sample") sample = true;
         else if (a == "--sweep-test") sweepTest = true;
         else if (a == "--zoom-test" && i + 1 < argc) zoomTest = atof(argv[++i]);
+        else if (a == "--check-test" && i + 1 < argc) checkTest = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--self-update") selfUpdate = true;
         else if (a == "--shots" && i + 1 < argc) shots = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--bench" && i + 1 < argc) bench = QString::fromLocal8Bit(argv[++i]);
@@ -198,6 +200,7 @@ int main(int argc, char** argv) {
     if (!regions.isEmpty() && !regionsOut.isEmpty()) w.testRegions(regions, regionsOut);
     if (sweepTest) w.testSweep(autoRender || renderIn >= 0);
     if (zoomTest > 0) w.testZoom(zoomTest);
+    if (!checkTest.isEmpty()) w.testCheck(checkTest);
     if (hover.contains(',')) {   // once the render is done, and again every 2 s (the window may still be laying out)
         const double fx = hover.section(',', 0, 0).toDouble(), fy = hover.section(',', 1, 1).toDouble();
         QTimer* ht = new QTimer(&w);

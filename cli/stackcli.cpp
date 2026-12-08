@@ -666,6 +666,105 @@ static int cmd_align(int argc, char** argv) {
     return 0;
 }
 
+// alignmemo DIR --out OUT [--drop 5,17,100] [align options]: the alignment's memo against fresh alignments. The whole
+// stack twice with one memo (the second run must give the first's report), then the stack without the dropped frames
+// with the memo and without it (the two reports must be equal). OUT gets sharp.txt: each frame's sharpness.
+static int cmd_alignmemo(int argc, char** argv) {
+    if (argc < 3) return usage();
+    AlignOptions ao;
+    ao.dir = argv[2];
+    std::vector<int> drop;
+    double cancel_after = 0;   // > 0: the first run is cancelled after that many seconds, then run again (the memo must come to no harm)
+    for (int i = 3; i + 1 < argc; i += 2) {
+        std::string a = argv[i], v = argv[i + 1];
+        if (a == "--out") ao.out = v;
+        else if (a == "--dust-map") {
+            auto fix = std::make_shared<DustFix>();
+            std::string why;
+            if (!build_dust_fix(v, *fix, &why)) { fprintf(stderr, "dust map: %s\n", why.c_str()); return 1; }
+            printf("dust map: %d spots, %zu pixels\n", fix->spots, fix->px.size());
+            ao.dust = fix;
+        }
+        else if (a == "--cancel-after") cancel_after = atof(v.c_str());
+        else if (a == "--drop") { for (size_t p = 0; p < v.size();) { size_t q = v.find(',', p); if (q == std::string::npos) q = v.size(); drop.push_back(atoi(v.substr(p, q - p).c_str())); p = q + 1; } }
+        else if (!parse_align_option(a, v, ao)) return usage();
+    }
+    if (ao.out.empty()) return usage();
+    ao.pairs_sel.clear();
+    // (the sharpness is a sum the GPU adds up in arrival order: equal to the last digits, not to the bit)
+    auto same_sharp = [](const AlignOut& a, const AlignOut& b) {
+        if (a.sharp.size() != b.sharp.size()) return false;
+        for (size_t k = 0; k < a.sharp.size(); ++k) if (std::abs(a.sharp[k] - b.sharp[k]) > 1e-6 * std::max(a.sharp[k], b.sharp[k])) return false;
+        return true;
+    };
+    auto same = [same_sharp](const AlignOptions& o, const AlignOut& a, const AlignOut& b) {
+        return same_sharp(a, b) && report_json(o, a) == report_json(o, b) && a.rs_dx == b.rs_dx && a.rs_dy == b.rs_dy && a.row_gain == b.row_gain && a.band_pct == b.band_pct &&
+               a.T.size() == b.T.size() && (a.T.empty() || memcmp(a.T.data(), b.T.data(), a.T.size() * sizeof(a.T[0])) == 0) && memcmp(a.rect, b.rect, sizeof a.rect) == 0 &&
+               (!a.dust) == (!b.dust) && (!a.dust || (a.dust->idx == b.dust->idx && a.dust->gain == b.dust->gain && a.dust->heal == b.dust->heal && a.dust->heal_w == b.dust->heal_w &&
+                                                      a.dust->fill == b.dust->fill && a.dust->fill_w == b.dust->fill_w && a.dust->deepest == b.dust->deepest));
+    };
+    auto timed = [](AlignOptions& o, AlignOut& A, const char* what) {
+        auto t0 = std::chrono::steady_clock::now();
+        int r = run_align(o, A);
+        printf("== %s: %.2f s (%d frames, %d frames and %d pairs from the memo), rc %d\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+               (int)A.paths.size(), A.memo_frames, A.memo_pairs, r);
+        return r;
+    };
+    AlignMemo memo;
+    AlignOut A1, A1b, A2, A3;
+    if (cancel_after > 0) {   // a run that is cancelled part-way, with the memo: what it leaves there must be whole
+        std::atomic<bool> stop{false};
+        AlignOptions oc = ao;
+        oc.memo = &memo;
+        oc.hooks.cancel = &stop;
+        std::thread th([&] { std::this_thread::sleep_for(std::chrono::milliseconds((int)(cancel_after * 1000))); stop.store(true); });
+        AlignOut Ac;
+        auto t0 = std::chrono::steady_clock::now();
+        const int r = run_align(oc, Ac);
+        th.join();
+        printf("== cancelled after %.1f s: rc %d after %.2f s; the memo holds %zu frames, %zu pairs\n", cancel_after, r,
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), memo.frames.size(), memo.pairs.size());
+    }
+    AlignOptions o1 = ao;
+    o1.memo = &memo;
+    if (int r = timed(o1, A1, cancel_after > 0 ? "the whole stack, after the cancelled run" : "the whole stack, memo empty")) return r;
+    if (cancel_after > 0) {   // ... against a run that never saw a memo
+        AlignOptions of = ao;
+        of.paths = A1.paths;
+        AlignOut Af;
+        if (int r = timed(of, Af, "the whole stack, fresh")) return r;
+        const bool okc = same(of, A1, Af);
+        printf("== after the cancelled run against fresh: %s\n", okc ? "EQUAL" : "DIFFERENT");
+        if (!okc) return 5;
+    }
+    AlignOptions o1b = ao;
+    o1b.memo = &memo;
+    o1b.paths = A1.paths;
+    if (int r = timed(o1b, A1b, "the whole stack again, with the memo")) return r;
+    o1.paths = A1.paths;   // (the report names the frames it was given)
+    bool ok = same(o1b, A1, A1b);
+    printf("== again against the first: %s\n", ok ? "EQUAL" : "DIFFERENT");
+    fs::create_directories(ao.out);
+    if (FILE* sf = fopen((fs::path(ao.out) / "sharp.txt").string().c_str(), "w")) {
+        for (size_t k = 0; k < A1.sharp.size(); ++k) fprintf(sf, "%s %.9g\n", A1.paths[k].filename().string().c_str(), A1.sharp[k]);
+        fclose(sf);
+    }
+    write_report(o1b, A1b, ao.out);
+    if (!drop.empty()) {
+        std::vector<fs::path> kept;
+        for (int k = 0; k < (int)A1.paths.size(); ++k) if (std::find(drop.begin(), drop.end(), k) == drop.end()) kept.push_back(A1.paths[k]);
+        AlignOptions o2 = ao, o3 = ao;
+        o2.memo = &memo;
+        o2.paths = o3.paths = kept;
+        if (int r = timed(o2, A2, "without the dropped frames, with the memo")) return r;
+        if (int r = timed(o3, A3, "without the dropped frames, fresh")) return r;
+        const bool ok2 = same(o3, A2, A3);
+        printf("== with the memo against fresh: %s\n", ok2 ? "EQUAL" : "DIFFERENT");
+        ok = ok && ok2;
+    }
+    return ok ? 0 : 5;
+}
+
 // ----------------------------------------------------------------------------- run: folder in, stack out
 
 static int cmd_run(int argc, char** argv) {
@@ -880,6 +979,10 @@ int main(int argc, char** argv) {
     if (cmd == "align") {
         try { return cmd_align(argc, argv); }
         catch (const std::exception& e) { fprintf(stderr, "align failed: %s\n", e.what()); return 1; }
+    }
+    if (cmd == "alignmemo") {
+        try { return cmd_alignmemo(argc, argv); }
+        catch (const std::exception& e) { fprintf(stderr, "alignmemo failed: %s\n", e.what()); return 1; }
     }
     if (cmd == "region") {
         try { return cmd_region(argc, argv); }

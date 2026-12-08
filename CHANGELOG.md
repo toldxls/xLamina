@@ -2,10 +2,15 @@
 
 The newest version first. In the program: Help > What's new.
 
+## Next version
+
+- **Check frames** (Render menu, toolbar, F6): finds the shifted, soft and warped frames in seconds, without a render. The list is coloured and the three Drop buttons work as after a render.
+- **Renders after the first start sooner:** the alignment keeps what it measured. With the same frames it is not repeated (about half a second instead of 8 to 24 s for 200 to 500 frames); after frames are dropped only the neighbours of the gaps are measured again (a quarter to a third of the time). The result is the same as a fresh alignment's.
+
 ## 1.4.1 (7 December 2026)
 
 - **Depth resolution 1/2:** the dark soft patches inside smooth crystals are gone. Sensor noise, strongest in the darkest frames, was taken for fine detail there; each frame's noise is now measured and left out.
-- B at the default 1/4, and C, render as in 1.4.0.
+- At the default 1/4, B and C render as in 1.4.0.
 
 ## 1.4.0 (7 December 2026)
 

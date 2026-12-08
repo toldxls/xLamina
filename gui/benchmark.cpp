@@ -415,7 +415,7 @@ void BenchmarkDialog::runNext() {
     stage_->setText(QString("Run %1 of %2: %3").arg(next_ + 1).arg(configs_.size()).arg(c.label));
     progress_->setValue(0);
     clock_.start();
-    worker_.start(jo, 12, true);
+    worker_.start(jo, 12, true, false);   // (a whole alignment every run: nothing taken from earlier ones)
 }
 
 void BenchmarkDialog::onProgress(QString stage, double f) {

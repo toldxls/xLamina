@@ -89,6 +89,12 @@ void FrameCache::prepare(const std::vector<fs::path>& paths, size_t budget_bytes
     budget_ = std::min(by_free, by_total);
 }
 
+size_t host_memory_free() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (size_t)ms.ullAvailPhys : 0;
+}
+
 void FrameCache::prepin(const std::vector<fs::path>& paths, size_t cap) {
     size_t want = 0;
     {

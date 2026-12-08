@@ -5,6 +5,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QCollator>
+#include <QCryptographicHash>
 #include <QSignalBlocker>
 #include <QDesktopServices>
 #include <QDialog>
@@ -280,6 +281,9 @@ void MainWindow::buildMenus() {
     cancelAct_ = render->addAction("&Cancel", QKeySequence("Esc"), this, &MainWindow::cancel);
     cancelAct_->setEnabled(false);
     render->addSeparator();
+    checkAct_ = render->addAction("Chec&k frames", QKeySequence("F6"), this, &MainWindow::checkFrames);
+    checkAct_->setToolTip("Find the shifted, soft and warped frames without rendering: the ticked frames are aligned and coloured in the list,\n"
+                          "and the three Drop entries below untick them. Seconds, not a render; the Render that follows does not align again.");
     dropShifted_ = render->addAction("Drop s&hifted frames", this, &MainWindow::dropShifted);
     dropShifted_->setEnabled(false);
     dropShifted_->setToolTip("Untick the frames in red: the shift from the previous frame is an outlier (the stage moved); then Render again.");
@@ -469,6 +473,7 @@ void MainWindow::buildUi() {
     connect(measureUnitBox_, QOverload<int>::of(&QComboBox::activated), this, [this](int u) { setUnits(u, view_->barUnit()); });
     tb->addWidget(measureUnitBox_);
     tb->addSeparator();
+    tb->addAction(checkAct_);
     tb->addAction(dropShifted_);
     tb->addAction(dropSoft_);
     tb->addAction(dropWarped_);
@@ -779,9 +784,10 @@ void MainWindow::buildUi() {
     softCutoff_->setValue(0.90);
     softCutoff_->setToolTip("A frame is flagged soft (amber) when its sharpness is under this share of its neighbours'.\n"
                             "Larger: more frames are flagged. Smaller: fewer. Default 0.90.\n"
-                            "It applies to the last render at once; the list shows each frame's share as \"sharp 0.97\".");
-    connect(softCutoff_, &QDoubleSpinBox::valueChanged, this, [this](double) {
-        if (result_ && (int)result_->align.T.size() == jobItems_.size()) labelWobble(result_->align, &result_->result);
+                            "It applies to the last render or check at once; the list shows each frame's share as \"sharp 0.97\".");
+    connect(softCutoff_, &QDoubleSpinBox::valueChanged, this, [this](double) {   // the list's flags again, from the job that set them
+        if (check_ && (int)check_->align.T.size() == checkItems_.size()) labelWobble(check_->align, nullptr, &checkItems_);
+        else if (result_ && (int)result_->align.T.size() == jobItems_.size()) labelWobble(result_->align, &result_->result);
     });
     mainForm_ = fl;
     smoothing_ = new QDoubleSpinBox;
@@ -1697,6 +1703,9 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     frames_.clear();
     frameTimes_.clear();
     jobItems_.clear();
+    checkItems_.clear();
+    check_.reset();
+    worker_.forgetAlignment();
     shifted_.clear();
     soft_.clear();
     warped_.clear();
@@ -2471,6 +2480,56 @@ void MainWindow::refineRegions(std::shared_ptr<RegionJobData> job) {
     worker_.startRegions(job);
 }
 
+void MainWindow::testCheck(const QString& file) {
+    auto log = [file](const QString& line) {
+        QFile f(file);
+        if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + "\n").toUtf8());
+    };
+    QString spec = qEnvironmentVariable("XLAMINA_CHECK_STEPS");
+    if (spec.isEmpty()) spec = "check;drop;render;render;check";
+    auto steps = std::make_shared<QStringList>(spec.split(';', Qt::SkipEmptyParts));
+    auto last = std::make_shared<QString>();
+    QTimer* t = new QTimer(this);
+    connect(t, &QTimer::timeout, this, [this, t, steps, last, log] {
+        if (worker_.running() || frames_.isEmpty()) return;
+        auto names = [](const QList<QListWidgetItem*>& rows) {
+            QStringList l;
+            for (QListWidgetItem* it : rows) l << it->text().section('\n', 0, 0);
+            return l.join(' ');
+        };
+        auto ticked = [this] { int n = 0; for (int r = 0; r < frameList_->count(); ++r) n += frameList_->item(r)->checkState() == Qt::Checked; return n; };
+        if (!last->isEmpty()) {   // the job that has ended: its stage line, the flags, and the render's B.tif
+            QString hash = "-";
+            if (last->startsWith("render") && result_ && result_->rc == 0) {
+                QFile b(QDir(result_->outDir).filePath("B.tif"));
+                if (b.open(QIODevice::ReadOnly)) { QCryptographicHash h(QCryptographicHash::Md5); h.addData(&b); hash = h.result().toHex(); }
+            }
+            log(QString("%1: %2 | shifted: %3 | soft: %4 | warped: %5 | B.tif %6 | render kept: %7").arg(*last, testStage(), names(shifted_), names(soft_), names(warped_), hash,
+                                                                                                    result_ && result_->rc == 0 ? "yes" : "no"));
+            last->clear();
+        }
+        if (steps->isEmpty()) { t->stop(); QTimer::singleShot(300, this, &QWidget::close); return; }
+        const QStringList f = steps->takeFirst().split(',');
+        const QString c = f.value(0);
+        if (c == "check" || c == "render") {
+            if (c == "check") checkFrames(); else render();
+            if (worker_.running()) *last = c;
+            else log(c + ": DID NOT START | " + testStage().section(" | ", 0, 0));
+        }
+        else if (c == "cutoff") { softCutoff_->setValue(f.value(1).toDouble()); log(QString("cutoff %1 | soft: %2").arg(f.value(1), names(soft_))); }
+        else if (c == "drop") { dropShifted(); dropSoft(); dropWarped(); log(QString("drop: %1 ticked").arg(ticked())); }
+        else if (c == "tickall") { tickAllFrames(); log(QString("tickall: %1 ticked").arg(ticked())); }
+        else if (c == "untick") {
+            for (const QString& n : f.mid(1))
+                for (int r = 0; r < frameList_->count(); ++r) if (frameList_->item(r)->text().startsWith(n)) frameList_->item(r)->setCheckState(Qt::Unchecked);
+            log(QString("untick: %1 ticked").arg(ticked()));
+        }
+        else if (c == "cancel") QTimer::singleShot(f.value(1).toInt() + 400, this, [this, log] { log("cancel pressed during: " + testStage().section(" | ", 0, 0)); cancel(); });
+        else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
+    });
+    t->start(400);
+}
+
 void MainWindow::testRegions(const QString& spec, const QString& dir) {
     QDir().mkpath(dir);
     auto log = [dir](const QString& line) {
@@ -2871,6 +2930,41 @@ void MainWindow::render() {
     worker_.start(jo, live > 0 ? live : 12, live == 0);
 }
 
+// Check frames: the ticked frames aligned and nothing else. The list gets its lines and colours (shift, sharpness,
+// warp) and the Drop actions their frames, as after a render; the last render and its outputs stay as they are. The
+// worker keeps what the alignment measured, so the Render that follows measures only what the dropped frames changed.
+void MainWindow::checkFrames() {
+    if (folder_.isEmpty()) { chooseFolder(); if (folder_.isEmpty()) return; }
+    if (worker_.running() || batchRunning_) return;
+    if (bench_ && bench_->running()) { note("The benchmark is running: stop it first.", 4000); return; }
+    JobOptions jo;
+    if (!buildJob(jo, false)) return;
+    if (builtItems_.size() < 2) { QMessageBox::information(this, "xLamina", "A stack needs at least 2 ticked frames."); return; }
+    if (!QDir(folder_).exists()) {
+        setStage("Cannot check: the folder with the frames is not there.");
+        QMessageBox::warning(this, "xLamina", QString("The folder with the frames is not there any more:\n%1\n\nIs its drive still connected?").arg(QDir::toNativeSeparators(folder_)));
+        return;
+    }
+    if (QString gp = QString::fromStdString(stackcore::gpu_problem(jo.align.devs, true)); !gp.isEmpty()) {
+        setStage("Cannot check: no usable NVIDIA GPU.");
+        QMessageBox::warning(this, "xLamina", gp);
+        return;
+    }
+    if (result_ && result_->rc == 0) jo.align.cache_also = result_->align.paths;   // the last render's frames stay in memory (Refine, Frame here)
+    checkItems_ = builtItems_;
+    checking_ = true;
+    if (!jo.stack.cache_frames) worker_.releaseCache();
+    thumbs_.stop();   // resumed in onFinished
+    saveSettings();
+    logRunStart("check", jo);
+    setBusy(true);
+    stageText_ = "starting";
+    elapsed_.start();
+    tick_.start();
+    if (hwDock_) hwDock_->raise();
+    worker_.startCheck(jo);
+}
+
 // ----------------------------------------------------------------------------- the dust map
 
 void MainWindow::chooseDustMap() {
@@ -3030,7 +3124,8 @@ QString MainWindow::failureMessage(const JobResultData& d) const {
                        "that use the GPU, set Output to Half resolution, or untick outputs you do not need.").arg(during);
     }
     if (d.rc == 2) return QString("A setting was not accepted%1: %2").arg(during, d.error.isEmpty() ? "see the Log panel" : d.error);
-    return QString("The render failed%1.\n\n%2\n\nHelp > Report a problem saves the details in one file to send.")
+    return QString(d.check ? "The check failed%1.\n\n%2\n\nHelp > Report a problem saves the details in one file to send."
+                           : "The render failed%1.\n\n%2\n\nHelp > Report a problem saves the details in one file to send.")
         .arg(during, d.error.isEmpty() ? "The Log panel has the details." : d.error);
 }
 
@@ -3076,6 +3171,7 @@ void MainWindow::setBusy(bool busy) {
     renderAct_->setEnabled(!busy);
     cancelBtn_->setEnabled(busy);
     cancelAct_->setEnabled(busy);
+    if (checkAct_) checkAct_->setEnabled(!busy);
     bool canSave = !busy && ((result_ && !result_->result.names.empty()) || !compare_.isEmpty());
     saveBtn_->setEnabled(canSave);
     saveAct_->setEnabled(canSave);
@@ -3101,7 +3197,7 @@ void MainWindow::onProgress(QString stage, double fraction) {
         if (c > 0) { strip = "Strip" + stage.mid(5, c - 3); stage = stage.mid(c + 2); }
     }
     if (stage.startsWith("reading") || stage.startsWith("frames from") || stage.startsWith("pass")) {
-        const int total = jobItems_.size();
+        const int total = checking_ ? checkItems_.size() : jobItems_.size();
         const int n = (int)std::lround(std::clamp(fraction, 0.0, 1.0) * total);
         // "frames from memory": the stack was read while the thumbnails loaded; this pass only converts it for the alignment
         const QString what = stage.startsWith("reading") ? "Read" : stage.startsWith("frames from") ? "From memory"
@@ -3218,7 +3314,8 @@ void MainWindow::showGeometry() {
 // frame, from the alignment. Steps far from the median are flagged as outliers.
 // Per-frame sharpness (FINDINGS 49): pass 1's focus energy against the four nearest frames' (frame_sharpness);
 // a frame blurred during its exposure is flagged soft. Render > Drop shifted frames / Drop soft frames untick each kind.
-void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::StackOptions::Result* R) {
+void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::StackOptions::Result* R, const QList<QListWidgetItem*>* rows) {
+    const QList<QListWidgetItem*>& items = rows ? *rows : jobItems_;
     shifted_.clear();
     soft_.clear();
     warped_.clear();
@@ -3227,9 +3324,10 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     dropSoft_->setEnabled(false);
     dropWarped_->setEnabled(false);
     int n = (int)A.T.size();
-    if (n != jobItems_.size() || n < 2) return;
+    if (n != items.size() || n < 2) return;
     stackcore::FrameSharpness sharp;
     if (R && (int)R->frame_energy.size() == n) sharp = stackcore::frame_sharpness(R->frame_energy, softCutoff_->value());
+    else if (!R && (int)A.sharp.size() == n) sharp = stackcore::frame_sharpness(A.sharp, softCutoff_->value());   // a check: the frames as read
     const bool haveSharp = sharp.threshold > 0;
     const bool haveRs = A.rs_bands > 0 && (int)A.rs_px.size() == n, haveBand = (int)A.band_pct.size() == n;
     QVector<double> step(n, 0.0), sstep(n, 0.0), rstep(n, 0.0);
@@ -3265,7 +3363,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     int worstk = -1;
     int nWobble = 0, softest = -1, nWarped = 0;
     for (int k = 0; k < n; ++k) {
-        QListWidgetItem* it = jobItems_[k];
+        QListWidgetItem* it = items[k];
         QString name = QFileInfo(frames_[it->data(Qt::UserRole).toInt()]).fileName();
         // the sharpness: the ratio to the neighbours (1.00 = as expected), shown on every row that has one
         QString sharpTxt;
@@ -3322,7 +3420,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         wobble_ += QString("; sharpness: %1 soft frame%2 (focus energy under %3 of the neighbours')")
                        .arg(sharp.n_soft).arg(sharp.n_soft == 1 ? "" : "s").arg(sharp.threshold, 0, 'f', 2);
         if (softest >= 0)
-            wobble_ += QString(", softest %1 at %2").arg(QFileInfo(frames_[jobItems_[softest]->data(Qt::UserRole).toInt()]).fileName()).arg(sharp.ratio[softest], 0, 'f', 2);
+            wobble_ += QString(", softest %1 at %2").arg(QFileInfo(frames_[items[softest]->data(Qt::UserRole).toInt()]).fileName()).arg(sharp.ratio[softest], 0, 'f', 2);
     }
     if (haveRs) wobble_ += QString("; rolling shutter: band-to-band displacement median %1 px, %2 warped frame%3 (above %4 px)")
                                .arg(A.rs_median_px, 0, 'f', 2).arg(nWarped).arg(nWarped == 1 ? "" : "s").arg(warpThr, 0, 'f', 2);
@@ -3406,6 +3504,38 @@ void MainWindow::sortFrames(bool byTime) {
     note(msg + ".", 6000);
 }
 
+// Ticked frames that cannot be opened, or are another size than the rest (deleted, being exported again, exported at
+// another size since the folder was opened): named, unticked and greyed in the job's rows, so the next Render or
+// Check frames goes on with the others.
+void MainWindow::framesUnusable(const JobResultData& d, const QList<QListWidgetItem*>& items, bool check) {
+    const auto& rej = d.align.rejected;
+    const size_t total = d.align.paths.size();
+    const bool all = rej.size() >= total, rows = (size_t)items.size() == total;
+    QStringList lines;
+    for (const auto& r : rej) {
+        if (r.index < 0 || (size_t)r.index >= total) continue;
+        const QString why = QString::fromStdString(r.why);
+        if (lines.size() < 8) lines << QString("%1: %2").arg(QString::fromStdWString(d.align.paths[r.index].filename().wstring()), why);
+        if (all || !rows) continue;
+        QListWidgetItem* it = items[r.index];
+        it->setCheckState(Qt::Unchecked);
+        it->setForeground(Qt::gray);
+        it->setToolTip(QString("Left out of the stack: %1.\nTick it again when the file is back as it was.").arg(why));
+    }
+    if ((int)rej.size() > lines.size()) lines << QString("… and %1 more").arg(rej.size() - lines.size());
+    syncAllFramesBox();
+    setStage(all ? QString("Stopped: none of the %1 ticked frames can be opened.").arg(total)
+                 : QString("Stopped: %1 ticked frame%2 cannot be stacked (now unticked and grey in the list).").arg(rej.size()).arg(rej.size() == 1 ? "" : "s"));
+    const QString nothing = check ? "Nothing was checked." : "Nothing was rendered.";
+    QMessageBox::warning(this, "xLamina",
+        all ? QString("None of the %1 ticked frames can be opened:\n\n%2\n\n%3 Is the drive with the frames still connected?").arg(total).arg(lines.join('\n'), nothing)
+            : QString("%1 of the %2 ticked frames cannot be stacked:\n\n%3\n\n%4 %5 unticked now and grey in the list: press %6 the others, or put the "
+                      "file%7 back as %8 and tick %9 again.")
+                  .arg(rej.size()).arg(total).arg(lines.join('\n'), nothing, rej.size() == 1 ? "It is" : "They are",
+                       check ? "Check frames or Render to go on with" : "Render to stack", rej.size() == 1 ? "" : "s",
+                       rej.size() == 1 ? "it was" : "they were", rej.size() == 1 ? "it" : "them"));
+}
+
 void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     if (bench_ && bench_->running()) return;   // the benchmark's runs are its own
     tick_.stop();
@@ -3430,6 +3560,33 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
         setStage(data->rc == 3 ? "Composite cancelled." : data->rc ? "The composite could not be made." : QString("Composite %1 made in %2 s.").arg(data->composite->label).arg(data->seconds, 0, 'f', 1));
         progress_->setValue(0);
         if (twoUp_) twoUp_->compositeDone(data);
+        return;
+    }
+    if (data->check) {   // Check frames: the list's flags; the last render and its outputs stay
+        checking_ = false;
+        setBusy(false);
+        resumeThumbnails();
+        DiagLog::runEnd(data->rc == 3 ? "check cancelled" : data->rc ? QString("check failed, code %1, stage \"%2\": %3").arg(data->rc).arg(data->stage, data->error)
+                                                                     : QString("check done in %1 s").arg(data->seconds, 0, 'f', 1));
+        progress_->setValue(0);
+        if (data->rc == 3) { setStage("Check cancelled."); return; }
+        if (data->rc != 0 && data->fail.kind == stackcore::Fail::FramesUnusable && !data->align.rejected.empty()) { framesUnusable(*data, checkItems_, true); return; }
+        if (data->rc != 0) {
+            const QString msg = failureMessage(*data);
+            QString first = msg.section('\n', 0, 0);
+            if (first.endsWith(':')) first.chop(1);
+            setStage("Check failed: " + first);
+            QMessageBox::warning(this, "xLamina", msg);
+            return;
+        }
+        check_ = data;
+        labelWobble(data->align, nullptr, &checkItems_);
+        QStringList flags;
+        if (!shifted_.isEmpty()) flags << QString("%1 shifted").arg(shifted_.size());
+        if (!soft_.isEmpty()) flags << QString("%1 soft").arg(soft_.size());
+        if (!warped_.isEmpty()) flags << QString("%1 warped").arg(warped_.size());
+        setStage(QString("Checked %1 frames in %2 s: %3").arg(data->align.paths.size()).arg(data->seconds, 0, 'f', 1)
+                     .arg(flags.isEmpty() ? QString("no frames flagged.") : flags.join(", ") + " (coloured in the list; the Drop buttons untick them)."));
         return;
     }
     if (data->sweep) {   // the last render's outputs stay; the variants go to the two-up viewer
@@ -3469,6 +3626,7 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     setBusy(false);
     liveView_->hide();
     resumeThumbnails();
+    check_.reset();   // the list's flags are this render's from here
     labelWobble(data->align, &data->result);
     if (data->rc != 0) restoreViewAfterJob();   // cancelled or failed: no output takes the last live view's place
     if (data->rc == 3) { setStage("Cancelled."); if (batchRunning_) batchFinish(true); return; }
@@ -3476,30 +3634,7 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     // at another size since the folder was opened): nothing was rendered. Named, unticked and greyed, so the next
     // Render stacks the others (the render used to go on without them, and said so only in the log)
     if (data->rc != 0 && data->fail.kind == stackcore::Fail::FramesUnusable && !data->align.rejected.empty() && !batchRunning_) {
-        const auto& rej = data->align.rejected;
-        const size_t total = data->align.paths.size();
-        const bool all = rej.size() >= total, rows = (size_t)jobItems_.size() == total;
-        QStringList lines;
-        for (const auto& r : rej) {
-            if (r.index < 0 || (size_t)r.index >= total) continue;
-            const QString why = QString::fromStdString(r.why);
-            if (lines.size() < 8) lines << QString("%1: %2").arg(QString::fromStdWString(data->align.paths[r.index].filename().wstring()), why);
-            if (all || !rows) continue;
-            QListWidgetItem* it = jobItems_[r.index];
-            it->setCheckState(Qt::Unchecked);
-            it->setForeground(Qt::gray);
-            it->setToolTip(QString("Left out of the stack: %1.\nTick it again when the file is back as it was.").arg(why));
-        }
-        if ((int)rej.size() > lines.size()) lines << QString("… and %1 more").arg(rej.size() - lines.size());
-        syncAllFramesBox();
-        setStage(all ? QString("Stopped: none of the %1 ticked frames can be opened.").arg(total)
-                     : QString("Stopped: %1 ticked frame%2 cannot be stacked (now unticked and grey in the list).").arg(rej.size()).arg(rej.size() == 1 ? "" : "s"));
-        QMessageBox::warning(this, "xLamina",
-            all ? QString("None of the %1 ticked frames can be opened:\n\n%2\n\nNothing was rendered. Is the drive with the frames still connected?").arg(total).arg(lines.join('\n'))
-                : QString("%1 of the %2 ticked frames cannot be stacked:\n\n%3\n\nNothing was rendered. %4 unticked now and grey in the list: press Render to stack "
-                          "the others, or put the file%5 back as %6 and tick %7 again.")
-                      .arg(rej.size()).arg(total).arg(lines.join('\n'), rej.size() == 1 ? "It is" : "They are", rej.size() == 1 ? "" : "s",
-                           rej.size() == 1 ? "it was" : "they were", rej.size() == 1 ? "it" : "them"));
+        framesUnusable(*data, jobItems_, false);
         return;
     }
     if (data->rc != 0) {

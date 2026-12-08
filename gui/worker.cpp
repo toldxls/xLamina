@@ -106,7 +106,7 @@ QImage readImageViaWindows(const QString& path, QString* err) {
     return img;
 }
 
-void Worker::start(const JobOptions& jo_in, int liveDown, bool quiet) {
+void Worker::start(const JobOptions& jo_in, int liveDown, bool quiet, bool memo) {
     if (running_) return;
     running_ = true;
     cancel_.store(false);
@@ -114,6 +114,7 @@ void Worker::start(const JobOptions& jo_in, int liveDown, bool quiet) {
     auto data = std::make_shared<JobResultData>();
     jo->stack.result = &data->result;
     jo->cache = jo->stack.cache_frames ? &cache_ : nullptr;   // with the cache off the resident frames are left alone, just not used
+    jo->align.memo = memo ? &memo_ : nullptr;
     launch(jo, data, liveDown, quiet, [](JobOptions& j, JobResultData& d, Hooks& hooks) {
         int rc = run_job(j, d.align, hooks);
         if (rc == 0) d.reportJson = QString::fromStdString(report_json(j.align, d.align));   // a failed job has no alignment to report
@@ -126,6 +127,19 @@ void Worker::start(const JobOptions& jo_in, int liveDown, bool quiet) {
         }
         return rc;
     });
+}
+
+void Worker::startCheck(const JobOptions& jo_in) {
+    if (running_) return;
+    running_ = true;
+    cancel_.store(false);
+    auto jo = std::make_shared<JobOptions>(jo_in);
+    auto data = std::make_shared<JobResultData>();
+    data->check = true;
+    jo->stack.result = nullptr;
+    jo->cache = jo->stack.cache_frames ? &cache_ : nullptr;
+    jo->align.memo = &memo_;
+    launch(jo, data, 12, true, [](JobOptions& j, JobResultData& d, Hooks& hooks) { return run_check(j, d.align, hooks); });
 }
 
 void Worker::startRegions(std::shared_ptr<RegionJobData> job) {
@@ -188,6 +202,7 @@ void Worker::startSweep(const JobOptions& jo_in, const std::vector<SweepVariant>
     data->outDir = outDir;
     jo->stack.result = nullptr;
     jo->cache = jo->stack.cache_frames ? &cache_ : nullptr;
+    jo->align.memo = &memo_;
     std::string out = outDir.toLocal8Bit().toStdString();
     launch(jo, data, liveDown, false, [variants, out](JobOptions& j, JobResultData& d, Hooks& hooks) {
         return run_sweep_job(j, variants, out, d.align, hooks);
