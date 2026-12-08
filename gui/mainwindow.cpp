@@ -492,11 +492,15 @@ void MainWindow::buildUi() {
             b->setCursor(Qt::PointingHandCursor);
             b->setStyleSheet(style);
             sl->addWidget(b);
+            return b;
         };
-        add(checkAct_, "QToolButton { background: #7a2fc9; color: white; border: 1px solid #b89af0; border-radius: 4px; padding: 3px 12px; font-weight: 600; }"
-                       "QToolButton:hover { background: #8f47dc; }"
-                       "QToolButton:pressed { background: #5d1fa0; }"
-                       "QToolButton:disabled { background: #4a4a4a; color: #9a9a9a; border-color: #3a3a3a; }");
+        // filled = a ticked frame has not been checked yet; outlined (done) = the list's flags cover every ticked frame
+        checkBtn_ = add(checkAct_, "QToolButton { background: #7a2fc9; color: white; border: 1px solid #b89af0; border-radius: 4px; padding: 3px 12px; font-weight: 600; }"
+                                   "QToolButton:hover { background: #8f47dc; }"
+                                   "QToolButton:pressed { background: #5d1fa0; }"
+                                   "QToolButton[done=\"true\"] { background: transparent; color: #b89af0; border-color: #9a6fe0; font-weight: normal; }"
+                                   "QToolButton[done=\"true\"]:hover { background: #7a2fc9; color: white; }"
+                                   "QToolButton:disabled { background: #4a4a4a; color: #9a9a9a; border-color: #3a3a3a; }");
         auto drop = [](const QColor& c) {
             auto rgba = [&c](int a) { return QString("rgba(%1, %2, %3, %4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(a); };
             const bool light = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150;   // the text that reads on the fill
@@ -2092,6 +2096,7 @@ void MainWindow::resetListHistory() {
     listCommand_ = false;
     qDeleteAll(parked_);
     parked_.clear();
+    labelled_.clear();
     if (undoList_) undoList_->setEnabled(false);
     if (redoList_) redoList_->setEnabled(false);
 }
@@ -2560,6 +2565,18 @@ void MainWindow::testCheck(const QString& file) {
         }
         else if (c == "cancel") QTimer::singleShot(f.value(1).toInt() + 400, this, [this, log] { log("cancel pressed during: " + testStage().section(" | ", 0, 0)); cancel(); });
         else if (c == "grab") { this->grab().save(QFileInfo(file).absoluteDir().filePath(f.value(1) + ".png")); log("grab " + f.value(1)); }
+        else if (c == "tip") {   // the popup of the row whose name starts with f[1], as a picture f[2].png
+            for (int r = 0; r < frameList_->count(); ++r)
+                if (frameList_->item(r)->text().startsWith(f.value(1))) {
+                    QLabel l(frameList_->item(r)->toolTip());
+                    l.setAttribute(Qt::WA_DontShowOnScreen);
+                    l.setMargin(6);
+                    l.adjustSize();
+                    l.grab().save(QFileInfo(file).absoluteDir().filePath(f.value(2) + ".png"));
+                    log("tip " + f.value(1));
+                    break;
+                }
+        }
         else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
     });
     t->start(400);
@@ -3365,23 +3382,40 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     else if (!R && (int)A.sharp.size() == n) sharp = stackcore::frame_sharpness(A.sharp, softCutoff_->value());   // a check: the frames as read
     const bool haveSharp = sharp.threshold > 0;
     const bool haveRs = A.rs_bands > 0 && (int)A.rs_px.size() == n, haveBand = (int)A.band_pct.size() == n;
-    QVector<double> step(n, 0.0), sstep(n, 0.0), rstep(n, 0.0);
+    QVector<double> step(n, 0.0), sstep(n, 0.0);
     for (int k = 1; k < n; ++k) {
         const Similarity &a = A.T[k - 1], &b = A.T[k];
         step[k] = std::hypot(b.tx - a.tx, b.ty - a.ty);
         double sa = std::hypot(a.zr, a.zi), sb = std::hypot(b.zr, b.zi);
         sstep[k] = 100.0 * (sb / sa - 1);
-        rstep[k] = (std::atan2(b.zi, b.zr) - std::atan2(a.zi, a.zr)) * kDeg;
     }
-    // robust threshold on the shift step: median + 4 x 1.4826 MAD, at least 0.5 px above the median
-    QVector<double> v(step.begin() + 1, step.end());
+    // gap[k]: how many frames of the list the step to frame k spans: 1 + the frame rows between it and the job's frame
+    // before it (unticked by hand or by the Drop buttons) + the removed rows that sat between the two in the folder.
+    // The stack's drift from frame to frame adds up across a gap, so a step is judged against that many frames of it.
+    // (Judged as a step between neighbours, the frame after a dropped one was flagged shifted by the next check, the
+    // one after that by the check after, and so on down the stack.)
+    QVector<int> gap(n, 1);
+    for (int k = 1; k < n; ++k) {
+        const int ra = frameList_->row(items[k - 1]), rb = frameList_->row(items[k]);
+        if (ra >= 0 && rb > ra)
+            for (int r = ra + 1; r < rb; ++r) {
+                QListWidgetItem* o = frameList_->item(r);
+                if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) ++gap[k];
+            }
+        const int ia = items[k - 1]->data(Qt::UserRole).toInt(), ib = items[k]->data(Qt::UserRole).toInt();
+        for (QListWidgetItem* o : parked_) if (const int i = o->data(Qt::UserRole).toInt(); i > ia && i < ib) ++gap[k];
+    }
+    // robust limit on the shift step per frame: median + 4 x 1.4826 MAD, at least 0.5 px above the median
+    QVector<double> v;
+    for (int k = 1; k < n; ++k) v << step[k] / gap[k];
     std::sort(v.begin(), v.end());
     double med = v[v.size() / 2];
     QVector<double> dev;
     for (double x : v) dev << std::abs(x - med);
     std::sort(dev.begin(), dev.end());
     double mad = 1.4826 * dev[dev.size() / 2];
-    double thr = med + std::max(4 * mad, 0.5);
+    const double slack = std::max(4 * mad, 0.5);
+    auto limit = [&](int k) { return gap[k] * med + slack * std::sqrt((double)gap[k]); };   // the drift adds up; the scatter as its root
     // the warped outliers (FINDINGS 51): the band-to-band displacement far above the stack's, the same robust rule,
     // at least 2 px above the median (the 8-band correction is too coarse for a frame shaken that hard)
     double warpThr = 0;
@@ -3415,41 +3449,51 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         } else {
             it->setText(QString("%1\nΔ %2 px  %3 %%4%5").arg(name).arg(step[k], 0, 'f', 2).arg(sstep[k], 0, 'f', 3).arg(sharpTxt).arg(rsTxt));
         }
-        bool flag = k > 0 && step[k] > thr;
+        bool flag = k > 0 && step[k] > limit(k);
         const bool warped = haveRs && A.rs_px[k] > warpThr;
         // red = the position jumped (wobble), amber = blurred (soft), violet = warped (rolling shutter); the first that applies
         it->setForeground(flag ? QBrush(kShiftedColor) : soft ? QBrush(kSoftColor) : warped ? QBrush(kWarpedColor) : QBrush());
-        QString tip = QString("To the reference: shift (%1, %2) px, scale %3, rotation %4°\n"
-                              "From the previous frame: %5 px, %6 %, %7°%8")
-                          .arg(A.T[k].tx, 0, 'f', 2).arg(A.T[k].ty, 0, 'f', 2).arg(std::hypot(A.T[k].zr, A.T[k].zi), 0, 'f', 5)
-                          .arg(std::atan2(A.T[k].zi, A.T[k].zr) * kDeg, 0, 'f', 4)
-                          .arg(step[k], 0, 'f', 3).arg(sstep[k], 0, 'f', 4).arg(rstep[k], 0, 'f', 4)
-                          .arg(flag ? QString("\nFLAGGED: above %1 px (median %2 px)").arg(thr, 0, 'f', 2).arg(med, 0, 'f', 2) : "");
-        if (hasRatio) {
-            tip += QString("\nFocus energy %1 % of the sharpest frame's, %2 of the neighbours' (soft below %3)")
-                       .arg(100.0 * sharp.energy[k] / sharp.peak, 0, 'f', 1).arg(sharp.ratio[k], 0, 'f', 3).arg(sharp.threshold, 0, 'f', 3);
-            if (soft) tip += "\nSOFT: blurred against its neighbours (movement during the exposure)";
+        // the popup: the name and its flags, then the row's numbers in the row's order, each with what it is and its
+        // limit; a flagged number in its flag's colour, with one sentence on what the flag means
+        auto mark = [](const QColor& c, const QString& t) { return QString("<span style='color:%1; font-weight:600'>%2</span>").arg(c.name(), t); };
+        auto line = [&mark](const QString& what, const QString& value, const QString& limit, const QColor* c) {
+            return QString("<tr><td>%1&nbsp;&nbsp;&nbsp;</td><td align='right'>%2&nbsp;&nbsp;&nbsp;</td><td><span style='color:gray'>%3</span></td></tr>")
+                .arg(what, c ? mark(*c, value) : value, limit);
+        };
+        QStringList marks, why;
+        if (flag) { marks << mark(kShiftedColor, "shifted"); why << "Shifted: it jumped sideways more than the stack's frames usually step."; }
+        if (soft) { marks << mark(kSoftColor, "soft"); why << "Soft: blurrier than the frames around it (movement during the exposure)."; }
+        if (warped) { marks << mark(kWarpedColor, "warped"); why << "Warped: shaken while the sensor was read out, so the picture is bent."; }
+        QString tip = QString("<qt><div style='white-space:nowrap'><b>%1</b>&nbsp;&nbsp;%2<table cellspacing='0' cellpadding='1'>")
+                          .arg(name.toHtmlEscaped(), marks.isEmpty() ? QString("<span style='color:gray'>not flagged</span>") : marks.join(", "));
+        if (k == 0) tip += line("First frame of the stack", "", "", nullptr);
+        else {
+            // (across dropped frames the step and its limit are those of the whole gap)
+            const QString from = gap[k] > 1 ? QString("the last ticked frame, %1 back").arg(gap[k]) : QString("the frame before");
+            tip += line("Shift from " + from, QString("%1 px").arg(step[k], 0, 'f', 2),
+                        QString(flag ? "over the limit of %1 px" : "limit %1 px").arg(limit(k), 0, 'f', 2), flag ? &kShiftedColor : nullptr);
+            tip += line("Size change from " + from, QString("%1 %").arg(sstep[k], 0, 'f', 3), "", nullptr);
         }
-        if (haveRs) {
-            QString bands;
-            for (int b = 0; b < A.rs_bands; ++b)
-                bands += QString("%1(%2, %3)").arg(b ? " " : "").arg(A.rs_dx[(size_t)k * A.rs_bands + b], 0, 'f', 1).arg(A.rs_dy[(size_t)k * A.rs_bands + b], 0, 'f', 1);
-            tip += QString("\nRolling shutter: displacement per row band, top to bottom, px: %1\n  band-to-band spread %2 px (stack median %3 px, warped above %4 px)")
-                       .arg(bands).arg(A.rs_px[k], 0, 'f', 2).arg(A.rs_median_px, 0, 'f', 2).arg(warpThr, 0, 'f', 2);
-            if (warped) tip += "\nWARPED: shaken during the readout, far beyond the stack's rolling shutter";
-        }
-        if (haveBand)
-            tip += QString("\nBrightness banding: LED flicker %1 % peak-to-peak across the rows (stack median %2 %, strongest period %3 rows)")
-                       .arg(A.band_pct[k], 0, 'f', 2).arg(A.band_median_pct, 0, 'f', 2).arg(A.band_peak_cycles > 0 ? A.H / A.band_peak_cycles : 0);
+        if (hasRatio)
+            tip += line("Sharpness against its neighbours", QString::number(sharp.ratio[k], 'f', 2),
+                        QString(soft ? "under the limit of %1" : "soft under %1").arg(sharp.threshold, 0, 'f', 2), soft ? &kSoftColor : nullptr);
+        if (haveRs)
+            tip += line("Warp (shake during the readout)", QString("%1 px").arg(A.rs_px[k], 0, 'f', 1),
+                        QString(warped ? "over the limit of %1 px" : "limit %1 px").arg(warpThr, 0, 'f', 1), warped ? &kWarpedColor : nullptr);
+        if (haveBand) tip += line("Brightness banding (lamp flicker)", QString("%1 %").arg(A.band_pct[k], 0, 'f', 1), "", nullptr);
+        tip += "</table>";
+        for (const QString& w : why) tip += w + "<br>";
+        tip += QString("<span style='color:gray'>Placed at (%1, %2) px, scale %3, turned %4° against the reference frame</span></div></qt>")
+                   .arg(A.T[k].tx, 0, 'f', 1).arg(A.T[k].ty, 0, 'f', 1).arg(std::hypot(A.T[k].zr, A.T[k].zi), 0, 'f', 4).arg(std::atan2(A.T[k].zi, A.T[k].zr) * kDeg, 0, 'f', 3);
         it->setToolTip(tip);
         if (flag) ++nWobble;
         if (flag) shifted_ << it;
         if (soft) soft_ << it;
         if (warped) { warped_ << it; ++nWarped; }
-        if (step[k] > worst) { worst = step[k]; worstk = it->data(Qt::UserRole).toInt(); }
+        if (step[k] / gap[k] > worst) { worst = step[k] / gap[k]; worstk = it->data(Qt::UserRole).toInt(); }
         if (soft && (softest < 0 || sharp.ratio[k] < sharp.ratio[softest])) softest = k;
     }
-    wobble_ = QString("wobble: median step %1 px, largest %2 px (%3), %4 flagged")
+    wobble_ = QString("wobble: median step %1 px a frame, largest %2 px (%3), %4 flagged")
                   .arg(med, 0, 'f', 2).arg(worst, 0, 'f', 2).arg(worstk >= 0 ? QFileInfo(frames_[worstk]).fileName() : "-").arg(nWobble);
     if (haveSharp) {
         wobble_ += QString("; sharpness: %1 soft frame%2 (focus energy under %3 of the neighbours')")
@@ -3463,6 +3507,8 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     dropShifted_->setEnabled(!shifted_.isEmpty());
     dropSoft_->setEnabled(!soft_.isEmpty());
     dropWarped_->setEnabled(!warped_.isEmpty());
+    labelled_ = QSet<QListWidgetItem*>(items.begin(), items.end());
+    updateCheckLook();
 }
 
 static void untick(QList<QListWidgetItem*>& rows, QAction* act, QStatusBar* bar, const char* what) {
@@ -3476,7 +3522,23 @@ void MainWindow::dropShifted() { untick(shifted_, dropShifted_, statusBar(), "sh
 void MainWindow::dropSoft() { untick(soft_, dropSoft_, statusBar(), "soft"); }
 void MainWindow::dropWarped() { untick(warped_, dropWarped_, statusBar(), "warped"); }
 
+// Check frames is filled while a ticked frame has no measurement from a check or a render, and outlined once all have
+void MainWindow::updateCheckLook() {
+    if (!checkBtn_) return;
+    bool todo = false;
+    for (int r = 0; r < frameList_->count() && !todo; ++r) {
+        QListWidgetItem* o = frameList_->item(r);
+        if (o->data(Qt::UserRole).toInt() < 0 || o->data(kDustRowRole).toBool()) continue;
+        todo = o->checkState() == Qt::Checked && !labelled_.contains(o);
+    }
+    if (checkBtn_->property("done").toBool() == !todo) return;
+    checkBtn_->setProperty("done", !todo);
+    checkBtn_->style()->unpolish(checkBtn_);
+    checkBtn_->style()->polish(checkBtn_);
+}
+
 void MainWindow::syncAllFramesBox() {
+    updateCheckLook();
     if (!allFrames_) return;
     int ticked = 0, total = 0;
     for (int r = 0; r < frameList_->count(); ++r) {

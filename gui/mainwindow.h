@@ -206,6 +206,9 @@ private:
     // the stack order and a frame may be listed more than once, so jobs refer to rows, not frames
     QList<QListWidgetItem*> jobItems_;     // the rows of the current / last render, in stack order
     QList<QListWidgetItem*> checkItems_;   // the rows of the running / last Check frames (the last render keeps jobItems_)
+    QToolButton* checkBtn_ = nullptr;      // the toolbar's Check frames: filled while a ticked frame is unchecked, outlined after
+    QSet<QListWidgetItem*> labelled_;      // the rows the last check or render measured
+    void updateCheckLook();
     bool checking_ = false;                // a Check frames job is running (the status line counts its rows)
     // what buildJob made of the list and the panel: the rows and the file tag become the job's (jobItems_, jobTag_)
     // only when a render or a sweep starts. A job that was built and not run (the sweep dialog cancelled, the
