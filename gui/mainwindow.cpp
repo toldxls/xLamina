@@ -19,6 +19,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGridLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QImageWriter>
@@ -76,6 +77,8 @@ static const char* kOutputHelp[] = {
 // (CB since 0.6.23: CBn is the better of the two)
 static bool isMenuOutput(int i) { return i == 3 || i == 4 || i == 5; }
 static const int kMaxRecent = 8;
+// the colours of the list's flags and of the toolbar's Drop buttons: shifted, soft, warped
+static const QColor kShiftedColor(230, 80, 80), kSoftColor(235, 160, 40), kWarpedColor(170, 130, 255);
 // a row of the frame list that is the dust map in use (a file of the open folder): listed, grey, never stacked
 static const int kDustRowRole = Qt::UserRole + 1;
 
@@ -473,10 +476,41 @@ void MainWindow::buildUi() {
     connect(measureUnitBox_, QOverload<int>::of(&QComboBox::activated), this, [this](int u) { setUnits(u, view_->barUnit()); });
     tb->addWidget(measureUnitBox_);
     tb->addSeparator();
-    tb->addAction(checkAct_);
-    tb->addAction(dropShifted_);
-    tb->addAction(dropSoft_);
-    tb->addAction(dropWarped_);
+    // Check frames and the three Drop buttons it serves, as one outlined set. Each Drop button is filled with its
+    // flag's colour in the list when there is a frame of that kind to drop, and only tinted with it until then.
+    {
+        QFrame* set = new QFrame;
+        set->setObjectName("checkSet");
+        set->setStyleSheet("QFrame#checkSet { background: transparent; border: 1px solid #9a6fe0; border-radius: 7px; }");
+        QHBoxLayout* sl = new QHBoxLayout(set);
+        sl->setContentsMargins(5, 3, 5, 3);
+        sl->setSpacing(5);
+        auto add = [&](QAction* a, const QString& style) {
+            QToolButton* b = new QToolButton;
+            b->setDefaultAction(a);
+            b->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            b->setCursor(Qt::PointingHandCursor);
+            b->setStyleSheet(style);
+            sl->addWidget(b);
+        };
+        add(checkAct_, "QToolButton { background: #7a2fc9; color: white; border: 1px solid #b89af0; border-radius: 4px; padding: 3px 12px; font-weight: 600; }"
+                       "QToolButton:hover { background: #8f47dc; }"
+                       "QToolButton:pressed { background: #5d1fa0; }"
+                       "QToolButton:disabled { background: #4a4a4a; color: #9a9a9a; border-color: #3a3a3a; }");
+        auto drop = [](const QColor& c) {
+            auto rgba = [&c](int a) { return QString("rgba(%1, %2, %3, %4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(a); };
+            const bool light = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150;   // the text that reads on the fill
+            return QString("QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 3px 10px; font-weight: 600; }"
+                           "QToolButton:hover { background: %3; }"
+                           "QToolButton:pressed { background: %4; }"
+                           "QToolButton:disabled { background: %5; border-color: %6; color: %7; font-weight: normal; }")
+                .arg(c.name(), light ? "#1c1c1c" : "white", c.lighter(118).name(), c.darker(125).name(), rgba(34), rgba(130), rgba(175));
+        };
+        add(dropShifted_, drop(kShiftedColor));
+        add(dropSoft_, drop(kSoftColor));
+        add(dropWarped_, drop(kWarpedColor));
+        tb->addWidget(set);
+    }
     tb->addSeparator();
     tb->addAction("Benchmark…", this, &MainWindow::benchmark);
     // the Update button, at the right end, shown only when a newer release exists
@@ -2490,7 +2524,7 @@ void MainWindow::testCheck(const QString& file) {
     auto steps = std::make_shared<QStringList>(spec.split(';', Qt::SkipEmptyParts));
     auto last = std::make_shared<QString>();
     QTimer* t = new QTimer(this);
-    connect(t, &QTimer::timeout, this, [this, t, steps, last, log] {
+    connect(t, &QTimer::timeout, this, [this, t, steps, last, log, file] {
         if (worker_.running() || frames_.isEmpty()) return;
         auto names = [](const QList<QListWidgetItem*>& rows) {
             QStringList l;
@@ -2525,6 +2559,7 @@ void MainWindow::testCheck(const QString& file) {
             log(QString("untick: %1 ticked").arg(ticked()));
         }
         else if (c == "cancel") QTimer::singleShot(f.value(1).toInt() + 400, this, [this, log] { log("cancel pressed during: " + testStage().section(" | ", 0, 0)); cancel(); });
+        else if (c == "grab") { this->grab().save(QFileInfo(file).absoluteDir().filePath(f.value(1) + ".png")); log("grab " + f.value(1)); }
         else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
     });
     t->start(400);
@@ -3383,7 +3418,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         bool flag = k > 0 && step[k] > thr;
         const bool warped = haveRs && A.rs_px[k] > warpThr;
         // red = the position jumped (wobble), amber = blurred (soft), violet = warped (rolling shutter); the first that applies
-        it->setForeground(flag ? QBrush(QColor(230, 80, 80)) : soft ? QBrush(QColor(235, 160, 40)) : warped ? QBrush(QColor(170, 130, 255)) : QBrush());
+        it->setForeground(flag ? QBrush(kShiftedColor) : soft ? QBrush(kSoftColor) : warped ? QBrush(kWarpedColor) : QBrush());
         QString tip = QString("To the reference: shift (%1, %2) px, scale %3, rotation %4°\n"
                               "From the previous frame: %5 px, %6 %, %7°%8")
                           .arg(A.T[k].tx, 0, 'f', 2).arg(A.T[k].ty, 0, 'f', 2).arg(std::hypot(A.T[k].zr, A.T[k].zi), 0, 'f', 5)
