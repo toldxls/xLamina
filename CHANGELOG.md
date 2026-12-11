@@ -2,10 +2,14 @@
 
 The newest version first. In the program: Help > What's new.
 
-## Next version
+## 1.5.0 (11 December 2026)
 
-- **Check frames** (Render menu, toolbar, F6): finds the shifted, soft and warped frames in seconds, without a render. The list is coloured and the three Drop buttons work as after a render.
+- **Check frames** (Render menu, toolbar, F6): finds the shifted, soft and warped frames in seconds, without a render. The list is coloured and the three Drop buttons work as after a render. In the toolbar they sit in one outline, each Drop button in its flag's colour; Check frames is filled while a ticked frame has not been checked.
 - **Renders after the first start sooner:** the alignment keeps what it measured. With the same frames it is not repeated (about half a second instead of 8 to 24 s for 200 to 500 frames); after frames are dropped only the neighbours of the gaps are measured again (a quarter to a third of the time). The result is the same as a fresh alignment's.
+- **Shifted frames:** the frame after a dropped one is no longer flagged. A step across unticked frames is judged against that many frames of the stack's drift.
+- **A cancelled render** keeps the flags the check before it found.
+- **Frame popup:** shorter. Each measure has a line with its limit, and each flag a sentence.
+- **Tooltips:** the name of a setting shows that setting's tooltip.
 
 ## 1.4.1 (7 December 2026)
 

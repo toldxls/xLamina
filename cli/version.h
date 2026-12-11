@@ -1,2 +1,2 @@
 #pragma once
-#define XLAMINA_VERSION "1.4.1"
+#define XLAMINA_VERSION "1.5.0"

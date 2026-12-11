@@ -286,7 +286,8 @@ void MainWindow::buildMenus() {
     render->addSeparator();
     checkAct_ = render->addAction("Chec&k frames", QKeySequence("F6"), this, &MainWindow::checkFrames);
     checkAct_->setToolTip("Find the shifted, soft and warped frames without rendering: the ticked frames are aligned and coloured in the list,\n"
-                          "and the three Drop entries below untick them. Seconds, not a render; the Render that follows does not align again.");
+                          "and Drop shifted / soft / warped untick them. Seconds, not a render; the Render that follows does not align again.\n"
+                          "The toolbar button is filled while a ticked frame has not been checked.");
     dropShifted_ = render->addAction("Drop s&hifted frames", this, &MainWindow::dropShifted);
     dropShifted_->setEnabled(false);
     dropShifted_->setToolTip("Untick the frames in red: the shift from the previous frame is an outlier (the stage moved); then Render again.");
@@ -432,6 +433,20 @@ void MainWindow::buildMenus() {
 
 // A setting's name in a form shows its setting's tooltip. Without one of its own it showed the tooltip of the
 // group box around it, which read as if it belonged to the setting pointed at.
+// Check frames in the toolbar. filled = a ticked frame has not been checked yet; outlined (done) = the list's flags
+// cover every ticked frame. The outlined text and the greyed look follow the theme (pale purple on a light window
+// was hard to read).
+static QString checkButtonStyle() {
+    const bool dark = QApplication::palette().color(QPalette::Window).lightness() < 128;
+    return QString("QToolButton { background: #7a2fc9; color: white; border: 1px solid #b89af0; border-radius: 4px; padding: 3px 12px; font-weight: 600; }"
+                   "QToolButton:hover { background: #8f47dc; }"
+                   "QToolButton:pressed { background: #5d1fa0; }"
+                   "QToolButton[done=\"true\"] { background: transparent; color: %1; border-color: #9a6fe0; font-weight: normal; }"
+                   "QToolButton[done=\"true\"]:hover { background: #7a2fc9; color: white; }"
+                   "QToolButton:disabled { background: %2; color: %3; border-color: %4; }")
+        .arg(dark ? "#b89af0" : "#6a2fc0", dark ? "#4a4a4a" : "#dcdcdc", dark ? "#9a9a9a" : "#8c8c8c", dark ? "#3a3a3a" : "#c8c8c8");
+}
+
 static void tipsOnLabels(QWidget* root) {
     if (!root) return;
     for (QFormLayout* f : root->findChildren<QFormLayout*>())
@@ -508,13 +523,7 @@ void MainWindow::buildUi() {
             sl->addWidget(b);
             return b;
         };
-        // filled = a ticked frame has not been checked yet; outlined (done) = the list's flags cover every ticked frame
-        checkBtn_ = add(checkAct_, "QToolButton { background: #7a2fc9; color: white; border: 1px solid #b89af0; border-radius: 4px; padding: 3px 12px; font-weight: 600; }"
-                                   "QToolButton:hover { background: #8f47dc; }"
-                                   "QToolButton:pressed { background: #5d1fa0; }"
-                                   "QToolButton[done=\"true\"] { background: transparent; color: #b89af0; border-color: #9a6fe0; font-weight: normal; }"
-                                   "QToolButton[done=\"true\"]:hover { background: #7a2fc9; color: white; }"
-                                   "QToolButton:disabled { background: #4a4a4a; color: #9a9a9a; border-color: #3a3a3a; }");
+            checkBtn_ = add(checkAct_, checkButtonStyle());
         auto drop = [](const QColor& c) {
             auto rgba = [&c](int a) { return QString("rgba(%1, %2, %3, %4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(a); };
             const bool light = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150;   // the text that reads on the fill
@@ -718,7 +727,7 @@ void MainWindow::buildUi() {
     fbl->addWidget(head);
     fbl->addWidget(frameList_, 1);
     connect(allFrames_, &QCheckBox::clicked, this, [this] {
-        if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); syncAllFramesBox(); return; }
+        if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); syncAllFramesBox(); return; }
         // the box has already moved on from the state it showed; decide from the rows themselves
         int ticked = 0, total = 0;
         for (int r = 0; r < frameList_->count(); ++r) {
@@ -1449,6 +1458,7 @@ std::vector<std::string> MainWindow::selectedOutputs() const {
 void MainWindow::setTheme(const QString& theme) {
     theme_ = theme;
     applyTheme(theme);
+    if (checkBtn_) checkBtn_->setStyleSheet(checkButtonStyle());
     appSettings().setValue("ui/theme", theme);
     if (theme == "system") note("The system style applies fully after a restart.", 6000);
 }
@@ -1665,7 +1675,7 @@ bool MainWindow::confirmLeaveStack() {
 
 void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     if (worker_.running()) {   // the running job refers to the list's rows (jobItems_, liveItem_, markedItem_)
-        note("A render is running; open the folder when it has finished.", 4000);
+        note(busyWhat() + "; open the folder when it has finished.", 4000);
         return;
     }
     QDir d(dir);
@@ -1758,6 +1768,7 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     frameTimes_.clear();
     jobItems_.clear();
     checkItems_.clear();
+    checkRun_.clear();
     check_.reset();
     worker_.forgetAlignment();
     shifted_.clear();
@@ -1933,6 +1944,7 @@ void MainWindow::frameMenu(const QPoint& pos) {
         c->setData(Qt::UserRole, idx);
         c->setToolTip("A second copy of this frame in the stack. Right-click to remove it.");
         frameList_->insertItem(row + 1, c);
+        syncAllFramesBox();   // (a ticked row no check has measured: Check frames shows it)
     } else if (chosen == remove) {
         removeFrameRows(picked);
     } else if (chosen == top || chosen == bottom) {
@@ -1958,7 +1970,7 @@ void MainWindow::frameMenu(const QPoint& pos) {
 // warped untick and count them) let go of them.
 void MainWindow::removeFrameRows(const QList<QListWidgetItem*>& rows) {
     if (rows.isEmpty()) return;
-    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
     int frames = 0, other = 0;
     const int at = frameList_->row(rows.first());
     {
@@ -1997,7 +2009,7 @@ void MainWindow::removeSelectedFrames() {
 }
 
 void MainWindow::reverseFrames() {
-    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
     if (frameList_->count() < 2) return;
     listCommand_ = true;
     QListWidgetItem* current = frameList_->currentItem();
@@ -2081,7 +2093,7 @@ void MainWindow::applyListState(const ListState& s) {
 }
 
 void MainWindow::stepList(bool redo) {
-    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
     listChanged();   // a change not yet looked at
     QList<ListState>& from = redo ? listRedo_ : listUndo_;
     QList<ListState>& to = redo ? listUndo_ : listRedo_;
@@ -2371,7 +2383,7 @@ void MainWindow::openSweep() {
 // a sweep from the panel's settings: the dialog picks what varies, the worker renders, onFinished opens the viewer
 void MainWindow::runSweep() {
     if (folder_.isEmpty()) { chooseFolder(); if (folder_.isEmpty()) return; }
-    if (worker_.running()) { note("A render is running; start the sweep when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; start the sweep when it has finished.", 4000); return; }
     if (bench_ && bench_->running()) { note("The benchmark is running: stop it first.", 4000); return; }
     JobOptions jo;
     if (!buildJob(jo, false)) return;
@@ -2487,7 +2499,7 @@ void MainWindow::setUnits(int measure, int bar) {
 void MainWindow::makeComposite(std::shared_ptr<CompositeJobData> job) {
     if (!twoUp_ || !job) return;
     QString why;
-    if (worker_.running()) why = "A render is running; make the composite when it has finished.";
+    if (worker_.running()) why = busyWhat() + "; make the composite when it has finished.";
     else if (bench_ && bench_->running()) why = "The benchmark is running; stop it first.";
     if (!why.isEmpty()) { twoUp_->compositeFailedToStart(why); return; }
     // the panel's settings; the render's own rows and file tag stay as they are (they change when a render starts)
@@ -2516,7 +2528,7 @@ void MainWindow::makeComposite(std::shared_ptr<CompositeJobData> job) {
 void MainWindow::refineRegions(std::shared_ptr<RegionJobData> job) {
     if (!twoUp_ || !job) return;
     QString why;
-    if (worker_.running()) why = "A render is running; press Refine when it has finished.";
+    if (worker_.running()) why = busyWhat() + "; press Refine when it has finished.";
     else if (bench_ && bench_->running()) why = "The benchmark is running; stop it first.";
     else if (!result_ || job->render != result_ || !result_->stack)
         why = "This image is not the last render's any more (another render, or another folder, came after it): leave Retouch, press Compare in the main window, and mark the regions again.";
@@ -3023,7 +3035,7 @@ void MainWindow::checkFrames() {
         return;
     }
     if (result_ && result_->rc == 0) jo.align.cache_also = result_->align.paths;   // the last render's frames stay in memory (Refine, Frame here)
-    checkItems_ = builtItems_;
+    checkRun_ = builtItems_;   // (checkItems_ and check_ stay the last finished check's: this one may be cancelled)
     checking_ = true;
     if (!jo.stack.cache_frames) worker_.releaseCache();
     thumbs_.stop();   // resumed in onFinished
@@ -3040,7 +3052,7 @@ void MainWindow::checkFrames() {
 // ----------------------------------------------------------------------------- the dust map
 
 void MainWindow::chooseDustMap() {
-    if (worker_.running()) { note("A render is running; set the dust map when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; set the dust map when it has finished.", 4000); return; }
     const QString start = !dustPath_.isEmpty() ? QFileInfo(dustPath_).absolutePath() : folder_.isEmpty() ? recent_.value(0) : folder_;
     const QString fn = QFileDialog::getOpenFileName(this, "Dust map: a photograph of an evenly lit white background", start,
                                                     QString("Images (*.tif *.tiff *.jpg *.jpeg *.png);;Images and raw files (*.tif *.tiff *.jpg *.jpeg *.png %1);;All files (*)").arg(kRawPatterns));
@@ -3171,13 +3183,13 @@ QString MainWindow::failureMessage(const JobResultData& d) const {
                        "If it happens again, update the NVIDIA driver.").arg(during, detail);
     case Fail::FileRead:
         return QString("A frame could not be read%1:\n%2\n\nCheck that the drive is still connected and the file opens elsewhere, "
-                       "or untick that frame and render again.").arg(during, detail);
+                       "or untick that frame and %3 again.").arg(during, detail, QString(d.check ? "check" : "render"));
     case Fail::FileWrite:
         return QString("The result could not be written:\n%1\n\nChoose another Output folder (or free some space, or close the program "
                        "that has the file open) and render again.").arg(QDir::toNativeSeparators(detail));
     case Fail::Alignment:
         return QString("The frames could not be aligned: %1.\n\nIf one frame is unlike the others (another subject, a blank or badly "
-                       "blurred frame), untick it and render again.").arg(detail);
+                       "blurred frame), untick it and %2 again.").arg(detail, QString(d.check ? "check" : "render"));
     case Fail::FramesUnusable:
         return QString("%1 of the ticked frames cannot be stacked:\n%2").arg(d.align.rejected.size()).arg(detail);
     case Fail::TooManyFrames:
@@ -3269,7 +3281,7 @@ void MainWindow::onProgress(QString stage, double fraction) {
         if (c > 0) { strip = "Strip" + stage.mid(5, c - 3); stage = stage.mid(c + 2); }
     }
     if (stage.startsWith("reading") || stage.startsWith("frames from") || stage.startsWith("pass")) {
-        const int total = checking_ ? checkItems_.size() : jobItems_.size();
+        const int total = checking_ ? checkRun_.size() : jobItems_.size();
         const int n = (int)std::lround(std::clamp(fraction, 0.0, 1.0) * total);
         // "frames from memory": the stack was read while the thumbnails loaded; this pass only converts it for the alignment
         const QString what = stage.startsWith("reading") ? "Read" : stage.startsWith("frames from") ? "From memory"
@@ -3399,7 +3411,8 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     if (n != items.size() || n < 2) return;
     stackcore::FrameSharpness sharp;
     if (R && (int)R->frame_energy.size() == n) sharp = stackcore::frame_sharpness(R->frame_energy, softCutoff_->value());
-    else if (!R && (int)A.sharp.size() == n) sharp = stackcore::frame_sharpness(A.sharp, softCutoff_->value());   // a check: the frames as read
+    // a check, or a render that ended before its fusion (cancelled, failed): the frames as the alignment read them
+    else if ((int)A.sharp.size() == n) sharp = stackcore::frame_sharpness(A.sharp, softCutoff_->value());
     const bool haveSharp = sharp.threshold > 0;
     const bool haveRs = A.rs_bands > 0 && (int)A.rs_px.size() == n, haveBand = (int)A.band_pct.size() == n;
     QVector<double> step(n, 0.0), sstep(n, 0.0);
@@ -3423,7 +3436,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
                 if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) ++gap[k];
             }
         const int ia = items[k - 1]->data(Qt::UserRole).toInt(), ib = items[k]->data(Qt::UserRole).toInt();
-        for (QListWidgetItem* o : parked_) if (const int i = o->data(Qt::UserRole).toInt(); i > ia && i < ib) ++gap[k];
+        for (QListWidgetItem* o : parked_) if (const int i = o->data(Qt::UserRole).toInt(); i > std::min(ia, ib) && i < std::max(ia, ib)) ++gap[k];   // (either way round: the list may be sorted backwards)
     }
     // robust limit on the shift step per frame: median + 4 x 1.4826 MAD, at least 0.5 px above the median
     QVector<double> v;
@@ -3431,7 +3444,9 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     std::sort(v.begin(), v.end());
     double med = v[v.size() / 2];
     QVector<double> dev;
-    for (double x : v) dev << std::abs(x - med);
+    // (each step's distance from the drift across its gap, on the scale of one frame's scatter: with every gap alike,
+    // as when every fifth frame is ticked, the limit sits where it does for neighbours)
+    for (int k = 1; k < n; ++k) dev << std::abs(step[k] - gap[k] * med) / std::sqrt((double)gap[k]);
     std::sort(dev.begin(), dev.end());
     double mad = 1.4826 * dev[dev.size() / 2];
     const double slack = std::max(4 * mad, 0.5);
@@ -3574,7 +3589,7 @@ void MainWindow::syncAllFramesBox() {
 }
 
 void MainWindow::tickAllFrames() {
-    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
     int n = 0;
     for (int r = 0; r < frameList_->count(); ++r) {
         QListWidgetItem* o = frameList_->item(r);
@@ -3590,7 +3605,7 @@ void MainWindow::tickAllFrames() {
 // files left out of the stack (grey) go to the end; a second copy of a frame sorts with its original; ties keep the
 // list's order; the selected row stays selected.
 void MainWindow::sortFrames(bool byTime) {
-    if (worker_.running()) { note("A render is running; the list can be changed when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
     if (frameList_->count() < 2) return;
     listCommand_ = true;
     QCollator coll;
@@ -3686,8 +3701,10 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
         DiagLog::runEnd(data->rc == 3 ? "check cancelled" : data->rc ? QString("check failed, code %1, stage \"%2\": %3").arg(data->rc).arg(data->stage, data->error)
                                                                      : QString("check done in %1 s").arg(data->seconds, 0, 'f', 1));
         progress_->setValue(0);
+        progressStatus_.clear();   // (the status bar kept "Aligning pairs" beside "Checked 200 frames")
+        if (!noteHeld()) statusBar()->clearMessage();
         if (data->rc == 3) { setStage("Check cancelled."); return; }
-        if (data->rc != 0 && data->fail.kind == stackcore::Fail::FramesUnusable && !data->align.rejected.empty()) { framesUnusable(*data, checkItems_, true); return; }
+        if (data->rc != 0 && data->fail.kind == stackcore::Fail::FramesUnusable && !data->align.rejected.empty()) { framesUnusable(*data, checkRun_, true); return; }
         if (data->rc != 0) {
             const QString msg = failureMessage(*data);
             QString first = msg.section('\n', 0, 0);
@@ -3697,6 +3714,7 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
             return;
         }
         check_ = data;
+        checkItems_ = checkRun_;
         labelWobble(data->align, nullptr, &checkItems_);
         QStringList flags;
         if (!shifted_.isEmpty()) flags << QString("%1 shifted").arg(shifted_.size());
@@ -3743,8 +3761,12 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     setBusy(false);
     liveView_->hide();
     resumeThumbnails();
-    check_.reset();   // the list's flags are this render's from here
-    labelWobble(data->align, &data->result);
+    // the list's flags are this render's from here. One that ended before its alignment (cancelled, a frame that
+    // cannot be read) measured nothing: the flags the last check or render found stay, with their Drop buttons.
+    if (jobItems_.size() >= 2 && (int)data->align.T.size() == jobItems_.size()) {
+        check_.reset();
+        labelWobble(data->align, &data->result);
+    }
     if (data->rc != 0) restoreViewAfterJob();   // cancelled or failed: no output takes the last live view's place
     if (data->rc == 3) { setStage("Cancelled."); if (batchRunning_) batchFinish(true); return; }
     // ticked frames that cannot be opened, or are another size than the rest (deleted, being exported again, exported
@@ -3837,7 +3859,7 @@ void MainWindow::batch() { batchDialog({}); }
 // and report.json go to <folder>_stacker. A folder that fails or holds no stack is noted and skipped.
 void MainWindow::batchDialog(const QStringList& preset) {
     if (batchRunning_ || worker_.running() || (bench_ && bench_->running())) {
-        note("A render is running; queue a batch when it has finished.", 4000);
+        note(busyWhat() + "; queue a batch when it has finished.", 4000);
         return;
     }
     QDialog dlg(this);
@@ -4106,7 +4128,7 @@ void MainWindow::openOutputFolder() {
 
 void MainWindow::benchmark() {
     if (bench_) { bench_->raise(); bench_->activateWindow(); return; }
-    if (worker_.running()) { note("A render is running; the benchmark can start when it has finished.", 4000); return; }
+    if (worker_.running()) { note(busyWhat() + "; the benchmark can start when it has finished.", 4000); return; }
     JobOptions jo;
     QStringList frames;
     if (!folder_.isEmpty()) {
@@ -4203,7 +4225,7 @@ void MainWindow::showUpdate() {
         state->setText(QString("This xLamina cannot write to its own folder (%1): download the zip and unpack it there yourself.").arg(here));
     } else if (busy) {
         go->setEnabled(false);
-        state->setText("A render is running: update when it has finished.");
+        state->setText(busyWhat() + ": update when it has finished.");
     } else {
         state->setText(QString("The new version replaces this one in %1 and xLamina restarts. Your settings are kept.").arg(here));
     }
@@ -4394,6 +4416,7 @@ void MainWindow::preferences() {
     connect(bb, &QDialogButtonBox::rejected, d, &QDialog::hide);
     l->addWidget(bb);
     guardWheel(gen);   // the wheel over a setting changes it only once it was clicked
+    tipsOnLabels(d);   // (built after the main window's)
     d->show();
 }
 
@@ -4511,7 +4534,7 @@ void MainWindow::dropEvent(QDropEvent* e) {
 
 void MainWindow::closeEvent(QCloseEvent* e) {
     if (worker_.running()) {
-        if (QMessageBox::question(this, "xLamina", "A render is running. Cancel it and quit?") != QMessageBox::Yes) { e->ignore(); return; }
+        if (QMessageBox::question(this, "xLamina", busyWhat() + ". Cancel it and quit?") != QMessageBox::Yes) { e->ignore(); return; }
         batchRunning_ = false;
         worker_.cancel();
         DiagLog::runEnd("closed by the user during the run");   // not a run that died: no notice at the next start

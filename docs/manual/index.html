@@ -130,21 +130,22 @@ li.aside { list-style:none; color:var(--dim); }
     <li><b>All frames</b>: tick or untick every frame at once.</li>
     <li><b>The tick</b>: only ticked frames are stacked. The cursor is on one.</li>
     <li>The file name.</li>
-    <li><b>Δ</b>: the shift from the previous frame in pixels and the change of scale in %, then <b>sharp</b>: the frame's focus energy against the five frames around it (1.00 = as expected).</li>
+    <li><b>Δ</b>: the shift from the previous ticked frame in pixels and the change of scale in %, then <b>sharp</b>: the frame's focus energy against the five frames around it (1.00 = as expected).</li>
     <li><b>warp</b>: rolling-shutter displacement between bands of sensor rows (px). <b>band</b>: the brightness ripple LED flicker left across the rows (% peak to peak).</li>
     <li>A frame in colour is flagged: red, amber or violet (see the table below).</li>
   </ol>
-  <figcaption>The list after a render. The second and third lines appear once a render has measured the frames.</figcaption>
+  <figcaption>The list after a render. The second and third lines appear once a render or a check has measured the frames.</figcaption>
 </figure>
 <p>The list is the stack order. Click a frame to see it at full resolution. A stack opened from several selected files lists only those files.</p>
 <table>
   <tr><th>Colour</th><th>Meaning</th><th>What to do</th></tr>
-  <tr><td>Red</td><td>The shift from the previous frame is an outlier: the stage or the specimen moved.</td><td>Render &gt; Drop shifted frames, then Render again.</td></tr>
+  <tr><td>Red</td><td>The shift from the previous ticked frame is an outlier: the stage or the specimen moved.</td><td>Render &gt; Drop shifted frames, then Render again.</td></tr>
   <tr><td>Amber</td><td>Soft: the focus energy fell under its neighbours' (blurred during the exposure). The cutoff is 0.90; change it in File &gt; Preferences &gt; General &gt; Soft frame below.</td><td>Render &gt; Drop soft frames.</td></tr>
   <tr><td>Violet</td><td>Warped far beyond the rest of the stack: shaken while the sensor was being read out.</td><td>Render &gt; Drop warped frames.</td></tr>
 </table>
 <p>The three Drop buttons are also in the toolbar; they untick the flagged frames and leave the files alone. <b>Render &gt; Tick all frames</b> puts every frame back.</p>
 <p><b>Render &gt; Check frames</b> (F6, also in the toolbar) finds the flagged frames without rendering: it aligns the ticked frames, fills in the list's lines and colours, and stops. It takes seconds. Drop what it flags, then Render: the render does not align the stack again, it measures only what the dropped frames changed. The same holds from one render to the next as long as the files are the same.</p>
+<p>In the toolbar, Check frames and the three Drop buttons sit in one outline. Check frames is filled while a ticked frame has not been checked, and outlined once every ticked frame has. A Drop button takes its flag's colour when there is a frame of that kind to drop. After a drop, the frame that follows a dropped one is judged across the gap, so it is not flagged for the stack's steady drift. A check measures sharpness on the frames as they are read and a render on the aligned frames, so a frame close to the cutoff can be amber after one and not after the other.</p>
 <h3>Changing the order, removing rows</h3>
 <ul>
   <li><b>Drag</b> a row to move it. <kbd>Ctrl</kbd> + click and <kbd>Shift</kbd> + click select several rows, which move together.</li>
@@ -750,6 +751,7 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><kbd>Ctrl+O</kbd></td><td>Open (one photo selected: its folder; several: those)</td></tr>
   <tr><td><kbd>Ctrl+Shift+O</kbd></td><td>Open a whole folder, chosen by its name</td></tr>
   <tr><td><kbd>F5</kbd> or <kbd>Ctrl+R</kbd></td><td>Render</td></tr>
+  <tr><td><kbd>F6</kbd></td><td>Check frames</td></tr>
   <tr><td><kbd>Esc</kbd></td><td>Cancel the render</td></tr>
   <tr><td><kbd>Ctrl+S</kbd></td><td>Save as…</td></tr>
   <tr><td><kbd>Ctrl+E</kbd></td><td>Open output folder</td></tr>
