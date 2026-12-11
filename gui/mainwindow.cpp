@@ -430,6 +430,20 @@ void MainWindow::buildMenus() {
 
 // ----------------------------------------------------------------------------- the window
 
+// A setting's name in a form shows its setting's tooltip. Without one of its own it showed the tooltip of the
+// group box around it, which read as if it belonged to the setting pointed at.
+static void tipsOnLabels(QWidget* root) {
+    if (!root) return;
+    for (QFormLayout* f : root->findChildren<QFormLayout*>())
+        for (int r = 0; r < f->rowCount(); ++r) {
+            QLayoutItem* li = f->itemAt(r, QFormLayout::LabelRole);
+            QLayoutItem* fi = f->itemAt(r, QFormLayout::FieldRole);
+            QWidget* label = li ? li->widget() : nullptr;
+            QWidget* field = fi ? fi->widget() : nullptr;
+            if (label && field && label->toolTip().isEmpty() && !field->toolTip().isEmpty()) label->setToolTip(field->toolTip());
+        }
+}
+
 void MainWindow::buildUi() {
     // ---- toolbar
     QToolBar* tb = addToolBar("Main");
@@ -944,8 +958,8 @@ void MainWindow::buildUi() {
     advanced_ = new QGroupBox("Advanced (depth and composition)");
     advanced_->setCheckable(true);
     advanced_->setChecked(false);
-    advanced_->setToolTip("The settings of B's depth map and composition that are worth changing. Unticked, the defaults are used.\n"
-                          "Change one at a time and compare at 1:1.");
+    advanced_->setToolTip("Checked = B is rendered with the settings below.\n"
+                          "Unchecked = with their defaults.");
     QFormLayout* al = new QFormLayout(advanced_);
     auto dspin = [](double lo, double hi, double step, double val, int dec, const QString& suffix, const QString& tip) {
         QDoubleSpinBox* s = new QDoubleSpinBox;
@@ -1144,6 +1158,8 @@ void MainWindow::buildUi() {
 
     status_ = new QLabel("");
     statusBar()->addPermanentWidget(status_);
+    tipsOnLabels(this);
+    tipsOnLabels(perfGroup_);   // (it moves to File > Preferences)
 }
 
 // ----------------------------------------------------------------------------- settings
@@ -2576,6 +2592,10 @@ void MainWindow::testCheck(const QString& file) {
                     log("tip " + f.value(1));
                     break;
                 }
+        }
+        else if (c == "labeltip") {   // the tooltip of the settings' names that begin with f[1]
+            for (QLabel* l : findChildren<QLabel*>())
+                if (l->text().remove('&').startsWith(f.value(1))) log(QString("label \"%1\": %2").arg(l->text(), l->toolTip().section('\n', 0, 0)));
         }
         else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
     });
