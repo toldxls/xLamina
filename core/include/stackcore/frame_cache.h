@@ -76,5 +76,6 @@ private:
 
 // the PC's memory that is free now, bytes (0 when it cannot be asked)
 size_t host_memory_free();
+size_t host_memory_room();   // what a job may plan to hold: the free memory, or half the PC's when less is free
 
 }  // namespace stackcore

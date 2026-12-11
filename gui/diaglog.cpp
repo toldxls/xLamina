@@ -12,12 +12,14 @@
 #include <QJsonObject>
 #include <QMutex>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QSysInfo>
 
 #include <algorithm>
 #include <thread>
 
+#include "crashdump.h"
 #include "prefs.h"
 #include "version.h"
 
@@ -95,6 +97,10 @@ QString redact(QString text) {
         text.replace(home, "%USERPROFILE%", Qt::CaseInsensitive);
         text.replace(QDir::fromNativeSeparators(home), "%USERPROFILE%", Qt::CaseInsensitive);
     }
+    // Any other folder (a comparison image from elsewhere, a path in an error's text, the profile in another
+    // spelling): a path that still starts at a drive or a share keeps its file's name only.
+    static const QRegularExpression rest(R"((?:(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\)[^\r\n"<>|*?:;,]*[\\/])");
+    text.replace(rest, "<folder>\\");
     return text;
 }
 
@@ -228,6 +234,8 @@ QString makeReport(const QString& folder, const QString& note, QString* why) {
     };
     put("system.txt", systemDetails() + "\n\nnow: " + hostSummary() + "\n" + (note.isEmpty() ? QString() : "\n" + note + "\n"));
     put("last-render.txt", lastRun().isEmpty() ? QString("(no render in this session)\n") : lastRun());
+    // a crash record no start has read into its log yet (a program that closes again at every start never does)
+    if (const QString crash = CrashDump::peekLast(); !crash.isEmpty()) put("last-crash.txt", crash + "\n");
     // the settings, with every value that holds a folder cut to its last part
     {
         QSettings s = appSettings();

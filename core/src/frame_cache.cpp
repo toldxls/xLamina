@@ -97,6 +97,16 @@ size_t host_memory_free() {
     return GlobalMemoryStatusEx(&ms) ? (size_t)ms.ullAvailPhys : 0;
 }
 
+// What a job may plan to hold in ordinary memory: what is free now, or half the PC's memory when less is free
+// (Windows moves other programs' memory out of the way), and never more than can still be committed.
+size_t host_memory_room() {
+    if (const char* f = stackcore::test_env("STACKER_HOST_FREE_GB")) return (size_t)(atof(f) * 1e9);   // test aid: a PC with little memory
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return (size_t)std::min<uint64_t>(std::max<uint64_t>(ms.ullAvailPhys, ms.ullTotalPhys / 2), ms.ullAvailPageFile);
+}
+
 void FrameCache::prepin(const std::vector<fs::path>& paths, size_t cap) {
     size_t want = 0;
     {

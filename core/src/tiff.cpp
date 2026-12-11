@@ -277,24 +277,27 @@ TiffInfo tiff_probe(const std::filesystem::path& path) {
     std::vector<uint8_t> ent(n * esz);
     if (f.read_at(ifd + cnt_sz, ent.data(), ent.size()) < ent.size()) { t.error = "bad IFD"; return t; }
 
-    auto values = [&](const uint8_t* e, uint16_t type, uint64_t count, std::vector<uint64_t>& out) {
+    // `want`: how many of the tag's values the caller uses. Only those are read: a tag may claim as many values as
+    // the file has bytes, and an IFD has thousands of entries (a padded file made one probe read gigabytes).
+    auto values = [&](const uint8_t* e, uint16_t type, uint64_t count, std::vector<uint64_t>& out, uint64_t want = 4) {
         size_t ts = Parser::type_size(type);
         if (!ts) return false;
         // the header is not trusted: no empty value (the callers read v[0]), and no more values than the file holds
         // (a count of 2^61 would wrap ts * count, a count of 2^32 would allocate 32 GB before the read fails)
         if (count == 0 || count > t.file_size / ts) return false;
         size_t total = ts * count, inl = P.big ? 8 : 4;
+        const uint64_t take = std::min(count, want);
         const uint8_t* src = e + (P.big ? 12 : 8);
         std::vector<uint8_t> buf;
         if (total > inl) {
             uint64_t off = P.num(src, (int)inl);
             if (off > t.file_size || total > t.file_size - off) return false;
-            buf.resize(total);
-            if (f.read_at(off, buf.data(), total) < total) return false;
+            buf.resize(ts * take);
+            if (f.read_at(off, buf.data(), buf.size()) < buf.size()) return false;
             src = buf.data();
         }
-        out.resize(count);
-        for (uint64_t i = 0; i < count; ++i) out[i] = P.num(src + i * ts, (int)ts);
+        out.resize(take);
+        for (uint64_t i = 0; i < take; ++i) out[i] = P.num(src + i * ts, (int)ts);
         return true;
     };
 
@@ -303,7 +306,7 @@ TiffInfo tiff_probe(const std::filesystem::path& path) {
     auto ascii = [&](const uint8_t* e, uint16_t type, uint64_t count) {
         std::string s;
         std::vector<uint64_t> b;
-        if (type != 2 || count == 0 || count > 256 || !values(e, type, count, b)) return s;
+        if (type != 2 || count == 0 || count > 256 || !values(e, type, count, b, count)) return s;
         for (uint64_t c : b) s.push_back((char)c);
         while (!s.empty() && (s.back() == '\0' || s.back() == ' ')) s.pop_back();
         return s;
@@ -311,10 +314,13 @@ TiffInfo tiff_probe(const std::filesystem::path& path) {
     std::string tiff_date, exif_date, exif_subsec;
     uint64_t exif_ifd = 0;
     bool tiled = false, has_pm = false, preview = false;
+    std::vector<bool> seen(65536);
     for (uint64_t i = 0; i < n; ++i) {
         const uint8_t* e = ent.data() + i * esz;
         uint16_t tag = (uint16_t)P.num(e, 2), type = (uint16_t)P.num(e + 2, 2);
         uint64_t count = P.num(e + 4, P.big ? 8 : 4);
+        if (seen[tag]) continue;   // a tag stands once in an IFD: a repeat is not read again
+        seen[tag] = true;
         if (tag == 306) { tiff_date = ascii(e, type, count); continue; }                                  // DateTime
         if (tag == 34665 && values(e, type, count, v) && !v.empty()) { exif_ifd = v[0]; continue; }     // the Exif IFD's offset
         if (tag == 34675 && count > 0 && count < (1u << 24)) {   // ICC profile: raw bytes
@@ -330,8 +336,12 @@ TiffInfo tiff_probe(const std::filesystem::path& path) {
         switch (tag) {
             case 254: case 256: case 257: case 258: case 259: case 262: case 273: case 277: case 278: case 279:
             case 284: case 322: case 323: case 324: case 325: case 339:
-                if (!values(e, type, count, v)) { t.error = "bad tag " + std::to_string(tag); return t; }
+            {
+                // the strip lists are read whole, and have no more entries than an image has rows (2^20 at most)
+                const bool list = tag == 273 || tag == 279;
+                if ((list && count > (1u << 20)) || !values(e, type, count, v, list ? count : 4)) { t.error = "bad tag " + std::to_string(tag); return t; }
                 break;
+            }
             default: continue;
         }
         switch (tag) {

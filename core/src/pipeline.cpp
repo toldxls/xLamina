@@ -260,7 +260,8 @@ static int load_frame_to_device(const fs::path& in, TiffInfo& info, float*& d_rg
     uint8_t* h = nullptr;
     const uint8_t* src = nullptr;
     size_t bytes = 0;
-    if (const FrameCache::Entry* e = cache ? cache->find(in) : nullptr) { src = e->buf + e->offset; bytes = e->bytes; }
+    // (a resident copy only when it is the size the header read just now gives: the file may have changed since)
+    if (const FrameCache::Entry* e = cache ? cache->find(in) : nullptr; e && e->bytes == info.pixel_bytes()) { src = e->buf + e->offset; bytes = e->bytes; }
     else {
         // ordinary memory: a frame pinned and unpinned for every call counted towards the driver's ceiling for
         // page-locked memory with two GPUs (FINDINGS 55), and one frame's upload does not need it
@@ -2645,6 +2646,11 @@ int run_sweep(const StackOptions& base, const std::vector<SweepVariant>& variant
     struct Prepared { StackOptions so; std::string key, note; };
     std::vector<Prepared> prep;
     for (auto& v : variants) {
+        // a variant's name is its folder inside out_dir: one name, not a path that leads elsewhere
+        if (v.name.empty() || v.name == "." || v.name == ".." || v.name.find_first_of("/\\:") != std::string::npos) {
+            logf("sweep: \"%s\" is not usable as a variant's name (it names the variant's folder)", v.name.c_str());
+            return 2;
+        }
         Prepared p{base, "", ""};
         for (auto& [a, val] : v.options) {
             if (!parse_stack_option(a, val, p.so)) { logf("sweep: variant %s: unknown option %s", v.name.c_str(), a.c_str()); return 2; }
@@ -3425,10 +3431,12 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     // number of frames, so a stack too long for the memory is refused here with the figures: allocating first left
     // the PC paging, or the job ending on "bad allocation".
     {
-        const size_t per = ((size_t)w * h + H) * sizeof(float), keep = (size_t)1 << 30, free0 = host_memory_free();
+        // (Against what the PC can give, not against what is free at this moment: free memory is low whenever other
+        // programs are open, Windows makes room, and a render of a few hundred frames ran that way before.)
+        const size_t per = ((size_t)w * h + H) * sizeof(float), keep = (size_t)1 << 30, free0 = host_memory_room();
         if (free0 && (size_t)N * per + keep > free0) {
             char msg[240];
-            snprintf(msg, sizeof msg, "The alignment of %d frames needs %.1f GB of memory (RAM) and %.1f GB is free: about %d frames fit.",
+            snprintf(msg, sizeof msg, "The alignment of %d frames needs %.1f GB of memory (RAM) and this PC can give it %.1f GB: about %d frames fit.",
                      N, N * per / 1e9, free0 / 1e9, free0 > keep ? (int)((free0 - keep) / per) : 0);
             logf("%s", msg);
             note_fail(Fail::HostMemory, msg);

@@ -12,10 +12,11 @@
 namespace CrashDump {
 
 void install(const QString& dir);   // call once, early: from here on an error that would close the program is written down
-QString takeLast();                 // at start: what the previous session's crash wrote (paths cut to the file's name), else empty
+QString takeLast();                 // at start: what the previous session's crash wrote (folders taken out, as in the log), else empty
+QString peekLast();                 // the same without clearing it: for a report made before a start got that far
 
 #ifdef XLAMINA_TEST_HOOKS
-void test(const QString& kind);     // developer aid (--crash-test KIND): null | throw | noexcept | abort | purecall | stack
+void test(const QString& kind);     // developer aid (--crash-test KIND): null | throw | noexcept | abort | purecall | stack | call | two
 #endif
 
 }  // namespace CrashDump

@@ -103,10 +103,11 @@ void Updater::check() {
         if (rel.version.isEmpty()) { emit failed("The release feed names no version."); return; }
         // what the feed says is used in a file name, opened in the browser and downloaded: each is held to the one
         // shape a release of this project has (a rehearsal feed, XLAMINA_UPDATE_FEED, may also name a local zip)
-        static const QRegularExpression versionShape("^\\d{1,4}(\\.\\d{1,4}){0,3}$");
+        static const QRegularExpression versionShape("^\\d{1,4}(\\.\\d{1,4}){0,3}\\z");
         if (!versionShape.match(rel.version).hasMatch()) { emit failed("The release feed names an unusable version."); return; }
         const QString home = "https://github.com/toldxls/xLamina/";
-        if (!rel.page.startsWith(home)) rel.page = home + "releases";
+        static const QRegularExpression pageShape("^https://github\\.com/toldxls/xLamina/[A-Za-z0-9._/\\-]*\\z");
+        if (!pageShape.match(rel.page).hasMatch()) rel.page = home + "releases";
         const bool rehearsal = !testEnv("XLAMINA_UPDATE_FEED").isEmpty();
         if (!rel.url.isEmpty() && !rel.url.startsWith(home + "releases/download/") && !(rehearsal && rel.url.startsWith("file:///"))) {
             emit failed("The release's download address is not on this project's GitHub page; nothing was downloaded.");
@@ -236,6 +237,11 @@ QString Updater::install(const QString& zip) {
 }
 
 void Updater::removeLeftovers() {
+    // Files that releases before 1.0.0 shipped and later ones do not: an update only adds and replaces, so a copy
+    // updated since then still had these decoders beside the program.
+    for (const char* gone : {"Qt6Svg.dll", "imageformats/qsvg.dll", "imageformats/qgif.dll", "imageformats/qico.dll", "iconengines/qsvgicon.dll",
+                             "generic/qtuiotouchplugin.dll"})
+        QFile::remove(QDir(appDir()).filePath(gone));
     // Only what install() renamed aside: a program file (exe, dll, ico, md, LICENSE; the manual's html, js, css, png, jpg) with ".old" or ".old2".."old9"
     // at the very end of its name, whose replacement sits beside it. The folder may hold the user's own files (a
     // zip unpacked straight into Downloads): "notes.old.txt" or "backup.old" there are none of our business.

@@ -9,7 +9,6 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
-#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -335,6 +334,7 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     regionTb_ = addToolBar("Regions");
     regionTb_->setMovable(false);
     regionLabel_ = new QLabel(" Refine regions: ");
+    regionLabel_->setTextFormat(Qt::PlainText);   // it names an image: a name is never formatting
     regionLabel_->setToolTip("Renders marked parts of the left pane's image again, with more detail.\n"
                              "The left pane must hold an output of the last render (B, C, CBn …), not a file, a frame or a composite.");
     regionTb_->addWidget(regionLabel_);
@@ -710,6 +710,7 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     outer->setSizes({340, 1100});
     setCentralWidget(outer);
     status_ = new QLabel;
+    status_->setTextFormat(Qt::PlainText);   // it names images and files
     statusBar()->addWidget(status_, 1);
     statusBar()->showMessage("Open a sweep folder or add images, then pick one for each pane. Space flips them; R retouches the left one from the right.");
 
@@ -897,8 +898,9 @@ void CompareWindow::addFile(const QString& name, const QString& path, const QStr
     Entry e;
     e.name = name; e.path = path; e.note = note; e.change = change;
     // its size from the file's header, for the list (the picture is read when it is first shown)
+    // (a file the engine's own reader does not know, a PNG for one, has no size here until it is shown: it is read
+    // by Windows' decoder then, and no decoder shipped with the program parses a file the user picks)
     if (const TiffInfo info = tiff_probe(path.toStdWString()); info.ok()) e.size = QSize((int)info.width, (int)info.height);
-    else e.size = QImageReader(path).size();
     addEntry(std::move(e));
 }
 
@@ -1005,6 +1007,13 @@ QString CompareWindow::testHideFrames(bool hidden) {
         .arg(framesBtn_->text(), framesBtn_->isHidden() ? "hidden" : "there");
 }
 
+// a text out of a file, for a label or the list: one line, no markup characters
+static QString plainText(QString s) {
+    s.truncate(120);
+    for (QChar& c : s) if (c == '<' || c == '>' || c == '&' || c < QChar(' ')) c = '_';
+    return s;
+}
+
 // sweep.json: {"variants": [{"name", "dir", "options", "rc", "seconds", "change_pct"}, ...]}
 void CompareWindow::openSweep(const QString& dir) {
     QFile f(QDir(dir).filePath("sweep.json"));
@@ -1019,11 +1028,19 @@ void CompareWindow::openSweep(const QString& dir) {
     for (const QJsonValue& v : doc.object().value("variants").toArray()) {
         QJsonObject o = v.toObject();
         if (o.value("rc").toInt(1) != 0) { ++failed; continue; }
-        QString vdir = o.value("dir").toString();
-        if (QDir::isRelativePath(vdir)) vdir = QDir(dir).filePath(vdir);
-        QString b = QDir(vdir).filePath("B.tif");
+        // A variant's folder is the one of that name inside the sweep's folder, wherever the file says it was
+        // written: a sweep.json from elsewhere could name any folder of this PC, or of another computer.
+        const QString sub = QFileInfo(QDir::fromNativeSeparators(o.value("dir").toString())).fileName();
+        if (sub.isEmpty() || sub == "." || sub == ".." || sub.contains(':')) { ++failed; continue; }
+        QString b = QDir(QDir(dir).filePath(sub)).filePath("B.tif");
         if (!QFileInfo::exists(b)) { ++failed; continue; }
-        vs.push_back({o.value("name").toString(), b, o.value("options").toString(), o.value("change_pct").toDouble(-1)});
+        vs.push_back({plainText(o.value("name").toString()), b, plainText(o.value("options").toString()), o.value("change_pct").toDouble(-1)});
+    }
+    {   // for the log: what was taken, as paths inside the sweep's folder
+        QStringList took;
+        for (const V& v : vs) took << v.name + " = " + QDir(dir).relativeFilePath(v.b);
+        DiagLog::write(QString("sweep folder: %1 variants%2%3").arg(vs.size()).arg(failed ? QString(" (%1 without a B)").arg(failed) : QString(),
+                                                                                    took.isEmpty() ? QString() : ": " + took.join(", ")));
     }
     std::stable_sort(vs.begin(), vs.end(), [](const V& a, const V& b) {
         if (a.change == 0 || b.change == 0) return a.change == 0 && b.change != 0;   // the base on top

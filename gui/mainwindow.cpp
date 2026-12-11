@@ -36,6 +36,7 @@
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QDateTime>
+#include <QTextBlock>
 #include <QTextBrowser>
 #include <QToolBar>
 #include <QMouseEvent>
@@ -88,6 +89,29 @@ static const int kDustRowRole = Qt::UserRole + 1;
 static const int kJumpRole = Qt::UserRole + 2;
 
 namespace {
+// Text that comes from outside the program (a release's notes): markdown without HTML, no picture or other file is
+// fetched for it (a picture's address may name another computer), and only https links open.
+class NotesBrowser : public QTextBrowser {
+public:
+    explicit NotesBrowser(const QString& markdown) {
+        setOpenLinks(false);
+        setOpenExternalLinks(false);
+        document()->setMarkdown(markdown, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub) | QTextDocument::MarkdownNoHTML);
+        connect(this, &QTextBrowser::anchorClicked, this, [](const QUrl& u) { if (u.scheme() == "https") QDesktopServices::openUrl(u); });
+    }
+    // (a value that is not null: left without one, the document reads the address as a file itself)
+    QVariant loadResource(int type, const QUrl&) override {
+        if (type == QTextDocument::ImageResource) { QImage none(1, 1, QImage::Format_ARGB32); none.fill(Qt::transparent); return none; }
+        return QByteArray("");
+    }
+};
+
+// A folder in Explorer. With the separator at its end the path can only be the folder: without it Windows would
+// start a program of the same name that sits beside it ("stack_stacker.cmd" beside "stack_stacker").
+void openFolderInExplorer(const QString& dir) {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::cleanPath(QDir(dir).absolutePath()) + "/"));
+}
+
 // The wheel changes a setting only when that setting has the keyboard focus (it was clicked or tabbed to). With the
 // pointer merely over a list or a number, scrolling the panel changed that setting without a word: Output went to
 // Half resolution that way. Without the focus the wheel goes on to whatever is behind (the panel scrolls).
@@ -205,6 +229,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     });
     // a render that never finished last time (the program closed by itself, froze and was ended, or the PC went
     // down): said once at the next start, with the way to send the details (not modal: unattended runs go on)
+#ifdef XLAMINA_TEST_HOOKS
+    // test aid, XLAMINA_OPEN_SWEEP=DIR: that sweep folder is opened in the compare window (the log says what was taken)
+    if (const QString sw = testEnv("XLAMINA_OPEN_SWEEP"); !sw.isEmpty()) QTimer::singleShot(1500, this, [this, sw] { twoUp(); twoUp_->openSweep(sw); });
+#endif
     QTimer::singleShot(900, this, [this] {
         const QString u = DiagLog::takeUnfinished();
         const QString c = CrashDump::takeLast();   // what the program wrote down when it closed on an error (crashdump.h)
@@ -437,7 +465,7 @@ void MainWindow::buildMenus() {
     help->addSeparator();
     QAction* rep = help->addAction("&Report a problem…", this, [this] { reportProblem(); });
     rep->setStatusTip("Save one file to send: the logs, this PC's details and the settings. No images.");
-    QAction* logs = help->addAction("Open the &log folder", this, [this] { QDesktopServices::openUrl(QUrl::fromLocalFile(DiagLog::dir())); });
+    QAction* logs = help->addAction("Open the &log folder", this, [this] { openFolderInExplorer(DiagLog::dir()); });
     logs->setStatusTip("The log files xLamina keeps: one per session, the last ten.");
     help->addSeparator();
     help->addAction("&About xLamina", this, &MainWindow::about);
@@ -3535,6 +3563,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
             const QString shiftNote = flag ? offTxt + QString(", over the limit of %1 px").arg(limit(k), 0, 'f', 2)
                                     : cleared[k] == 1 ? QString("the stage moved at a dropped frame before it")
                                     : cleared[k] == 2 ? QString("the way back from the frame before")
+                                    : cleared[k] == 3 ? QString("it did not move from the frame before")
                                     : offTxt + QString(", limit %1 px").arg(limit(k), 0, 'f', 2);
             tip += line("Shift from " + from, QString("%1 px").arg(step[k], 0, 'f', 2), shiftNote, flag ? &kShiftedColor : nullptr);
             tip += line("Size change from " + from, QString("%1 %").arg(sstep[k], 0, 'f', 3), "", nullptr);
@@ -4151,7 +4180,7 @@ void MainWindow::saveCurrent() {
 void MainWindow::openOutputFolder() {
     QString d = result_ && !result_->outDir.isEmpty() ? result_->outDir : outDir_->text();
     if (d.isEmpty() || !QDir(d).exists()) { note("No output folder yet.", 3000); return; }
-    QDesktopServices::openUrl(QUrl::fromLocalFile(d));
+    openFolderInExplorer(d);
 }
 
 // ----------------------------------------------------------------------------- tools
@@ -4213,6 +4242,9 @@ void MainWindow::onUpdateAvailable(const ReleaseInfo& r) {
     updateBtn_->setText(QString("Update to %1").arg(r.version));
     updateBtn_->setToolTip(QString("xLamina %1 is available (this is %2). Click to read what changed and update.").arg(r.version, XLAMINA_VERSION));
     updateAct_->setVisible(!skipped || updateManual_);
+#ifdef XLAMINA_TEST_HOOKS
+    if (!testEnv("XLAMINA_NOTES_DUMP").isEmpty()) updateManual_ = true;   // test aid: the dialog opens by itself (below)
+#endif
     if (updateManual_) { updateManual_ = false; showUpdate(); }
     else if (!skipped) note(QString("xLamina %1 is available: the Update button at the right of the toolbar.").arg(r.version), 12000);
 }
@@ -4227,13 +4259,29 @@ void MainWindow::showUpdate() {
     d->resize(680, 520);
     QVBoxLayout* l = new QVBoxLayout(d);
     l->addWidget(new QLabel(QString("<b>xLamina %1</b> is available; this is %2.").arg(update_.version, XLAMINA_VERSION)));
-    QTextBrowser* notes = new QTextBrowser;
-    notes->setOpenExternalLinks(true);
-    notes->setMarkdown(update_.notes.isEmpty() ? QString("No release notes.") : update_.notes);
+    QTextBrowser* notes = new NotesBrowser(update_.notes.isEmpty() ? QString("No release notes.") : update_.notes);
     l->addWidget(notes, 1);
-    QLabel* page = new QLabel(QString("<a href=\"%1\">Release page</a> · %2 MB").arg(update_.page).arg(update_.size / 1048576.0, 0, 'f', 1));
+    QLabel* page = new QLabel(QString("<a href=\"%1\">Release page</a> · %2 MB").arg(update_.page.toHtmlEscaped()).arg(update_.size / 1048576.0, 0, 'f', 1));
     page->setOpenExternalLinks(true);
     l->addWidget(page);
+#ifdef XLAMINA_TEST_HOOKS
+    // test aid, XLAMINA_NOTES_DUMP=FILE: what the notes became, what each picture named in them resolved to, and
+    // the link under them
+    if (const QString dump = testEnv("XLAMINA_NOTES_DUMP"); !dump.isEmpty()) {
+        QFile f(dump);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QString pics;
+            for (QTextBlock b = notes->document()->begin(); b.isValid(); b = b.next())
+                for (auto it = b.begin(); !it.atEnd(); ++it)
+                    if (it.fragment().charFormat().isImageFormat()) {
+                        const QString name = it.fragment().charFormat().toImageFormat().name();
+                        const QImage img = notes->document()->resource(QTextDocument::ImageResource, QUrl(name)).value<QImage>();
+                        pics += QString("picture %1 -> %2 x %3\n").arg(name).arg(img.width()).arg(img.height());
+                    }
+            f.write((notes->toHtml() + "\n---\n" + pics + "page: " + page->text() + "\n").toUtf8());
+        }
+    }
+#endif
     QProgressBar* bar = new QProgressBar;
     bar->setRange(0, 1000);
     bar->hide();
@@ -4488,7 +4536,7 @@ void MainWindow::reportProblem() {
     QString why;
     const QString p = DiagLog::makeReport(folder, note, &why);
     if (p.isEmpty()) { QMessageBox::warning(this, "xLamina", "The report could not be saved: " + why); return; }
-    QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(p)});
+    QProcess::startDetached(QDir(qEnvironmentVariable("SystemRoot", "C:/Windows")).filePath("explorer.exe"), {"/select,", QDir::toNativeSeparators(p)});
     QMessageBox::information(this, "Report a problem",
                              QString("Saved:\n%1\n\nIt holds the logs of this session and the two before it, this PC's details (Windows, processor, "
                                      "memory, graphics cards and driver) and xLamina's settings. It holds no images, and your user folder's name "

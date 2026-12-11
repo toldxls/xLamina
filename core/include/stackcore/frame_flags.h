@@ -7,7 +7,10 @@
 // limit is 4 x the median of those distances, at least 0.5 px. Two kinds of step over the limit are not flagged:
 //   1  the step holds the jump a dropped, flagged frame carried (the stage moved once and stayed: the frame that
 //      follows the dropped one did not jump);
-//   2  the way back of the frame before, which jumped and is the one flagged.
+//   2  the way back of the frame before, which jumped and is the one flagged;
+//   3  no step at all (under half a pixel) in a stack that drifts: a second copy of the frame before it, or two
+//      exposures at one position, lies one whole drift off the trend without having jumped. (When the next frame
+//      makes the way up, the frame did fall behind its neighbours, and is flagged as any other.)
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -23,7 +26,7 @@ struct ShiftStep {
 
 struct ShiftFlags {
     std::vector<char> shifted;        // per frame: flagged
-    std::vector<char> cleared;        // per frame: 0, or why a step over the limit is not flagged (1, 2 above)
+    std::vector<char> cleared;        // per frame: 0, or why a step over the limit is not flagged (1, 2, 3 above)
     std::vector<double> rx, ry, off;  // per frame: its step minus the drift across its gap, and that vector's length
     std::vector<int> gap;
     double drift_x = 0, drift_y = 0;  // the stack's usual step a frame
@@ -62,8 +65,14 @@ inline ShiftFlags shift_flags(const std::vector<ShiftStep>& s) {
         rho.push_back(f.scatter(k));
     }
     f.lim = std::max(4 * median(rho), 0.5);
+    const double kStill = 0.5;   // px: a shorter step is a frame that did not move
     for (int k = 1; k < n; ++k) {
         bool over = f.off[k] > f.limit(k);
+        if (over && std::hypot(s[k].dx, s[k].dy) <= kStill) {
+            const bool caught_up = k + 1 < n && f.off[k + 1] > f.limit(k + 1) &&
+                                   std::hypot(f.rx[k] + f.rx[k + 1], f.ry[k] + f.ry[k + 1]) <= f.lim * std::sqrt((double)(f.gap[k] + f.gap[k + 1]));
+            if (!caught_up) { over = false; f.cleared[k] = 3; }
+        }
         if (over && s[k].has_jump && std::hypot(f.rx[k] - s[k].jx, f.ry[k] - s[k].jy) <= f.limit(k)) { over = false; f.cleared[k] = 1; }
         if (over && f.shifted[k - 1] && std::hypot(f.rx[k] + f.rx[k - 1], f.ry[k] + f.ry[k - 1]) <= f.lim * std::sqrt((double)(f.gap[k] + f.gap[k - 1]))) {
             over = false;

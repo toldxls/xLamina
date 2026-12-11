@@ -48,7 +48,7 @@ void smooth_weighted(std::vector<float>& v, std::vector<float>& wt, int w, int h
 }
 }  // namespace
 
-bool load_dust_map(const std::filesystem::path& map, DustMapData& M, std::string* err) {
+static bool load_dust_map_impl(const std::filesystem::path& map, DustMapData& M, std::string* err) {
     auto fail = [&](const std::string& why) { if (err) *err = why; return false; };
     M = DustMapData{};
     std::vector<uint8_t> rgb;
@@ -56,6 +56,8 @@ bool load_dust_map(const std::filesystem::path& map, DustMapData& M, std::string
     std::string why;
     if (!decode_rgb8(map, rgb, w, h, &why)) return fail("the dust map could not be read: " + why);
     if (w < 64 || h < 64) return fail("the dust map is too small");
+    // (the planes below take 19 bytes a pixel: a map is a frame of the camera, not a picture of any size)
+    if ((uint64_t)w * h > (1ull << 28)) return fail("the dust map is too large (over 268 megapixels)");
     const size_t n = (size_t)w * h;
     std::vector<float> lum(n);
     double mean = 0;
@@ -153,7 +155,17 @@ bool load_dust_map(const std::filesystem::path& map, DustMapData& M, std::string
 // The dust in a map that has been read: `darker` is how much darker than its surroundings a pixel must be to count
 // (0.03 = 3 %; lower finds fainter specks, and below about 1 % the map's own noise and 8-bit steps as well),
 // `margin` how far around each such pixel the correction reaches, in pixels.
+bool load_dust_map(const std::filesystem::path& map, DustMapData& M, std::string* err) {
+    try { return load_dust_map_impl(map, M, err); }
+    catch (const std::bad_alloc&) { M = DustMapData{}; if (err) *err = "not enough memory for the dust map"; return false; }
+}
+
+static bool detect_dust_impl(const DustMapData& M, float darker, int margin, DustFix& out, std::string* err);
 bool detect_dust(const DustMapData& M, float darker, int margin, DustFix& out, std::string* err) {
+    try { return detect_dust_impl(M, darker, margin, out, err); }
+    catch (const std::bad_alloc&) { out = DustFix{}; if (err) *err = "not enough memory for the dust map"; return false; }
+}
+static bool detect_dust_impl(const DustMapData& M, float darker, int margin, DustFix& out, std::string* err) {
     auto fail = [&](const std::string& why) { if (err) *err = why; return false; };
     out = DustFix{};
     const int w = M.w, h = M.h;

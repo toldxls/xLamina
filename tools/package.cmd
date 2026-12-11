@@ -62,11 +62,15 @@ xcopy /e /q /y dist\%NAME%\* dist\_zip\xLamina\ >nul
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\_zip\xLamina' -DestinationPath 'dist\%NAME%.zip'"
 rmdir /s /q dist\_zip
 rem the debug information of exactly these exes, kept beside the zip and never shipped: a crash report's lines are
-rem read with it
-if exist dist\%NAME%-symbols rmdir /s /q dist\%NAME%-symbols
-mkdir dist\%NAME%-symbols
-copy /y %XL_BUILD%\gui\xLamina.pdb dist\%NAME%-symbols\ >nul
-copy /y %XL_BUILD%\cli\stackcli.pdb dist\%NAME%-symbols\ >nul
+rem read with it. The folder carries the exe's link time, which a crash record states ("build: 6b1c5f7d ..."), so
+rem packaging again does not replace the symbols of a build that is already out.
+set STAMP=
+for /f %%s in ('powershell -NoProfile -Command "$b=[IO.File]::ReadAllBytes('dist\%NAME%\xLamina.exe'); '{0:x8}' -f [BitConverter]::ToUInt32($b, [BitConverter]::ToInt32($b, 60) + 8)"') do set STAMP=%%s
+if "%STAMP%"=="" ( echo the exe's link time could not be read & exit /b 7 )
+if exist dist\%NAME%-symbols-%STAMP% rmdir /s /q dist\%NAME%-symbols-%STAMP%
+mkdir dist\%NAME%-symbols-%STAMP%
+copy /y %XL_BUILD%\gui\xLamina.pdb dist\%NAME%-symbols-%STAMP%\ >nul
+copy /y %XL_BUILD%\cli\stackcli.pdb dist\%NAME%-symbols-%STAMP%\ >nul
 echo dist\%NAME%.zip
 rem the zip's SHA-256, for the release notes (GitHub states the same digest for the uploaded asset; the updater checks it)
 certutil -hashfile dist\%NAME%.zip SHA256 | findstr /v ":"

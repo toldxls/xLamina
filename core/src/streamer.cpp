@@ -170,14 +170,20 @@ StreamerStats stream_frames(const std::vector<std::filesystem::path>& paths, con
                 int k = next++;
                 if (k >= N) break;
                 if (!infos[k].ok()) continue;
+                // A resident copy is used when it is the size this pass's header gives (the buffers on the cards are
+                // sized from the headers); a file that changed under the cache is read again, outside it.
+                bool stale = false;
                 if (opt.cache) {
                     if (const FrameCache::Entry* e = opt.cache->find(paths[k])) {   // resident: no read
-                        { std::lock_guard<std::mutex> lk(stat_m); ++st.from_cache; st.bytes += e->bytes; }
-                        q.push({k, e->buf, e->offset, e->bytes, false});
-                        continue;
+                        if (e->bytes == infos[k].pixel_bytes()) {
+                            { std::lock_guard<std::mutex> lk(stat_m); ++st.from_cache; st.bytes += e->bytes; }
+                            q.push({k, e->buf, e->offset, e->bytes, false});
+                            continue;
+                        }
+                        stale = true;
                     }
                 }
-                uint8_t* buf = opt.cache ? opt.cache->reserve(cap) : nullptr;
+                uint8_t* buf = opt.cache && !stale ? opt.cache->reserve(cap) : nullptr;
                 const bool pooled = buf == nullptr;
                 if (pooled) buf = pool.acquire();
                 TiffRead rd = tiff_read_pixels(paths[k], infos[k], buf, cap);

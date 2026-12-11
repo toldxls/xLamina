@@ -123,6 +123,20 @@ void test_flags() {
     f = shift_flags(steps_of(bx, by, all));
     check(flagged(f, all) == std::vector<int>{90}, "a step of the usual length in the opposite direction is flagged (%s)", list(flagged(f, all)).c_str());
 
+    // a second copy of a frame in the list: it did not move, and the stack goes on from it (a quiet stack, so that
+    // one drift is well over the limit)
+    std::vector<double> qx(n), qy(n);
+    for (int k = 0; k < n; ++k) { qx[k] = 0.8 * k + r.sym(0.05); qy[k] = -1.5 * k + r.sym(0.05); }
+    std::vector<int> twice;
+    for (int k = 0; k < n; ++k) { twice.push_back(k); if (k == 60) twice.push_back(k); }
+    f = shift_flags(steps_of(qx, qy, twice));
+    check(flagged(f, twice).empty() && f.cleared[61] == 3, "a second copy of a frame is not flagged in a stack that drifts (%s), limit %.2f px", list(flagged(f, twice)).c_str(), f.lim);
+    // a frame that stood still and the next one made the way up: it fell behind its neighbours
+    bx = qx; by = qy;
+    bx[60] = bx[59]; by[60] = by[59];
+    f = shift_flags(steps_of(bx, by, all));
+    check(flagged(f, all) == std::vector<int>{60} && f.cleared[61] == 2, "a frame that stood still while the stack went on is flagged, alone (%s)", list(flagged(f, all)).c_str());
+
     // every fifth frame ticked: the limit must not tighten
     std::vector<int> fifth;
     for (int k = 0; k < n; k += 5) fifth.push_back(k);

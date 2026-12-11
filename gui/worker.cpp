@@ -355,6 +355,9 @@ void ThumbLoader::start(const QStringList& files, int width, const QList<int>& i
             const std::filesystem::path path(files[i].toStdWString());
             TiffInfo info = tiff_probe(path.native());
             if (!info.ok()) return false;
+            // no thumbnail for a small file that unpacks to gigabytes (a flat image saved compressed): six of those
+            // decoded at once took the PC's memory
+            if (info.pixel_bytes() > ((size_t)3 << 29) && info.file_size < info.pixel_bytes() / 100) return false;
             if ((info.jpeg || info.raw) && width < (int)info.width / 2) {   // a thumbnail: decoded small by the codec itself (a raw file developed at half size); no cache fill (the render's 16 readers decode in parallel). The full-size view below decodes whole
                 std::vector<uint8_t> small;
                 int sw = 0, sh = 0;
@@ -391,12 +394,17 @@ void ThumbLoader::start(const QStringList& files, int width, const QList<int>& i
                 }
             };
             // resident already (the folder was opened before, or a render read it): sample it under the cache's lock
-            if (cache && cache->with(path, [&](const stackcore::FrameCache::Entry& e) { sample(e.buf + e.offset); })) {
+            // (only when the copy is the size the header gives now: a file that changed since is read again)
+            bool fromCache = false, stale = false;
+            if (cache) cache->with(path, [&](const stackcore::FrameCache::Entry& e) {
+                if (e.bytes == info.pixel_bytes()) { sample(e.buf + e.offset); fromCache = true; } else stale = true;
+            });
+            if (fromCache) {
                 emit thumbnail(indices.isEmpty() ? i : indices.value(i, i), img);
                 return true;
             }
             const size_t cap = tiff_buffer_capacity(info.pixel_bytes());
-            uint8_t* pinned = cache ? cache->reserve(cap) : nullptr;   // nullptr: no cache, or its budget is spent
+            uint8_t* pinned = cache && !stale ? cache->reserve(cap) : nullptr;   // nullptr: no cache, or its budget is spent
             if (pinned) {
                 TiffRead rd = tiff_read_pixels(path, info, pinned, cap);
                 if (!rd.ok()) { cache->unreserve(pinned, cap); return false; }

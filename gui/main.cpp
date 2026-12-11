@@ -203,8 +203,15 @@ int main(int argc, char** argv) {
 #endif
     if (!updatedFrom.isEmpty()) w.notifyUpdated(updatedFrom);
     // a folder, or several image files (a stack of just those: files dropped onto the program's icon arrive this way)
-    if (positional.size() > 1 && !QFileInfo(positional.first()).isDir()) w.openFiles(positional);
-    else if (!folder.isEmpty()) { if (QFileInfo(folder).isDir()) w.openFolder(folder); else w.openFiles({folder}); }
+    // (an error while they are read is one of this start, not the end of the program: the window opens empty)
+    try {
+        if (positional.size() > 1 && !QFileInfo(positional.first()).isDir()) w.openFiles(positional);
+        else if (!folder.isEmpty()) { if (QFileInfo(folder).isDir()) w.openFolder(folder); else w.openFiles({folder}); }
+    } catch (const std::exception& e) {
+        DiagLog::write(QString("opening what the command line names failed: %1").arg(e.what()));
+    } catch (...) {
+        DiagLog::write("opening what the command line names failed");
+    }
     if (autoRender) QMetaObject::invokeMethod(&w, "render", Qt::QueuedConnection);
     if (!batchDirs.isEmpty()) {
         QMetaObject::invokeMethod(&w, [&w, batchDirs] { w.startBatch(batchDirs); }, Qt::QueuedConnection);

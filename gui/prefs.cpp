@@ -140,7 +140,10 @@ QSettings appSettings() {
     // beside the user's
     static const QString file = testEnv("XLAMINA_SETTINGS");
     if (!file.isEmpty()) return QSettings(file, QSettings::IniFormat);
-    return QSettings(QSettings::IniFormat, QSettings::UserScope, "xLamina", "xLamina");
+    // The user's own file, named outright: asked for by scope, Qt also reads the keys it lacks from
+    // C:\ProgramData\xLamina\xLamina.ini, which any account of the PC can create.
+    static const QString own = QSettings(QSettings::IniFormat, QSettings::UserScope, "xLamina", "xLamina").fileName();
+    return QSettings(own, QSettings::IniFormat);
 }
 
 // ----------------------------------------------------------------------------- theme

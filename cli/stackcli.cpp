@@ -504,6 +504,11 @@ static int cmd_depth(int argc, char** argv) {
     if (vm.empty() || mm.empty()) { fprintf(stderr, "no volume.txt / manifest.txt in %s\n", vd.string().c_str()); return 1; }
     int dw = atoi(vm["dw"].c_str()), dh = atoi(vm["dh"].c_str()), K = atoi(vm["K"].c_str());
     int ow = atoi(mm["w"].c_str()), oh = atoi(mm["h"].c_str());
+    // the two text files are not trusted: sizes an image can have, and as many layers as the depth pass takes
+    if (dw < 1 || dh < 1 || ow < 1 || oh < 1 || dw > (1 << 20) || dh > (1 << 20) || ow > (1 << 20) || oh > (1 << 20) || K < 1 || K > 512) {
+        fprintf(stderr, "volume.txt / manifest.txt give unusable sizes (%d x %d x %d, output %d x %d)\n", dw, dh, K, ow, oh);
+        return 1;
+    }
     size_t nd = (size_t)dw * dh, no = (size_t)ow * oh;
     std::vector<float> V, guide, ga;
     std::vector<uint16_t> Lv;
@@ -513,6 +518,10 @@ static int cmd_depth(int argc, char** argv) {
         if (crop.size() != 4) return usage();
         if (ow % dw != 0 || oh % dh != 0) { fprintf(stderr, "--crop needs an integer output/depth ratio (%d/%d, %d/%d)\n", ow, dw, oh, dh); return 1; }
         int sx = ow / dw, sy = oh / dh, x0 = crop[0], y0 = crop[1], cw = crop[2], ch = crop[3];
+        if (x0 < 0 || y0 < 0 || cw < 1 || ch < 1 || x0 > dw - cw || y0 > dh - ch) {
+            fprintf(stderr, "--crop %d,%d,%d,%d is not inside the depth map (%d x %d)\n", x0, y0, cw, ch, dw, dh);
+            return 1;
+        }
         std::vector<float> V2((size_t)cw * ch * K), ga2((size_t)cw * ch), g2((size_t)cw * sx * ch * sy);
         std::vector<uint16_t> L2((size_t)cw * ch * K);
         for (int k = 0; k < K; ++k)
@@ -618,7 +627,9 @@ static std::vector<SweepVariant> read_grid(const fs::path& file) {
             vars.swap(next);
         }
         for (auto& s : vars) {
+            // (the name becomes a folder's name: only letters, digits, '.', '-', '+' and '_' of the file's text go into it)
             for (auto& [opt, val] : s.options) s.name += (s.name.empty() ? "" : "_") + opt.substr(2) + "-" + val;
+            for (char& c : s.name) if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '+' || c == '_')) c = '_';
             all.push_back(s);
         }
     }
@@ -963,12 +974,14 @@ int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     if (cmd == "--version" || cmd == "-v") { printf("xLamina %s\n", XLAMINA_VERSION); return 0; }
-    if (cmd == "probe") return cmd_probe(argc, argv);
-    if (cmd == "dump") return cmd_dump(argc, argv);
-    if (cmd == "stream") return cmd_stream(argc, argv);
-    if (cmd == "warp") return cmd_warp(argc, argv);
-    if (cmd == "fold") return cmd_fold(argc, argv);
-    if (cmd == "depth") return cmd_depth(argc, argv);
+    // the developer commands: an error in one ends it with its text, as in the commands below
+    const std::pair<const char*, int (*)(int, char**)> dev[] = {{"probe", cmd_probe}, {"dump", cmd_dump}, {"stream", cmd_stream},
+                                                                {"warp", cmd_warp}, {"fold", cmd_fold}, {"depth", cmd_depth}};
+    for (const auto& [name, run] : dev)
+        if (cmd == name) {
+            try { return run(argc, argv); }
+            catch (const std::exception& e) { fprintf(stderr, "%s failed: %s\n", name, e.what()); return 1; }
+        }
     if (cmd == "stack") {
         try { return cmd_stack(argc, argv); }
         catch (const std::exception& e) { fprintf(stderr, "stack failed: %s\n", e.what()); return 1; }

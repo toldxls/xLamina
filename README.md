@@ -197,7 +197,7 @@ newest Qt 6 found there; set `QT_DIR` to choose another.
 The tests make their own small stack, render it and compare the alignment, B and C with what is known about the
 scene and with the hashes in `tests\reference.txt`. A change that is meant to alter the render is accepted with
 `tools\test.cmd --update`. A release is built without the developer and test aids (`-DXLAMINA_TEST_HOOKS=OFF`),
-and its debug files go to `dist\xLamina-<version>-win64-symbols`: `tools\crash_lines.py` reads a crash
+and its debug files go to `dist\xLamina-<version>-win64-symbols-<link time>`: `tools\crash_lines.py` reads a crash
 record's lines with them.
 
 ## Layout

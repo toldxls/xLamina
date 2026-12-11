@@ -42,7 +42,7 @@ DustDialog::DustDialog(const QString& path, float darker, int margin, QWidget* p
     // speck of a few percent shows (in the photograph itself it is a faint grey dot on white)
     {
         QImage img(map_.w, map_.h, QImage::Format_Grayscale8);
-        for (int y = 0; y < map_.h; ++y) {
+        for (int y = 0; y < map_.h && !img.isNull(); ++y) {   // (null: no memory for the picture; the dialog opens without it)
             uchar* row = img.scanLine(y);
             const float* r = map_.ratio.data() + (size_t)y * map_.w;
             for (int x = 0; x < map_.w; ++x) row[x] = (uchar)std::lround(std::clamp((r[x] - 0.80f) / 0.25f, 0.f, 1.f) * 255.f);
