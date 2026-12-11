@@ -34,8 +34,9 @@ $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
 if ($got -ne $ArchiveSha256.ToLower()) { throw "$($p.Version)$name has SHA-256 $got, not the expected $ArchiveSha256" }
 
 # the archive holds bin, include, lib, plugins ... as an installed Qt has them; Windows' own tar reads 7z
-$z = Get-Command 7z.exe -ErrorAction SilentlyContinue
-if ($z) { & $z.Source x $file "-o$Dest" -y | Out-Null }
+$z = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+if (-not $z -and (Test-Path "$env:ProgramFiles\7-Zip\7z.exe")) { $z = "$env:ProgramFiles\7-Zip\7z.exe" }
+if ($z) { & $z x $file "-o$Dest" -y | Out-Null }
 else { & "$env:SystemRoot\System32\tar.exe" -xf $file -C $Dest }
 if ($LASTEXITCODE -ne 0) { throw "unpacking $name failed" }
 if (-not (Test-Path (Join-Path $Dest "lib\cmake\Qt6\Qt6Config.cmake"))) { throw "no Qt in $Dest after unpacking" }

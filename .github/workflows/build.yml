@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   windows:
-    runs-on: windows-2025
+    runs-on: windows-2022   # has Visual Studio 2022; windows-2025 now comes with Visual Studio 2026
     timeout-minutes: 90
     strategy:
       fail-fast: false
