@@ -1,0 +1,59 @@
+# Checks that a clean copy of the repository compiles, with and without the developer and test aids, and runs the
+# tests that need no GPU (the runners have none; tools\test.cmd on a PC with a card runs them all).
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        hooks: ["ON", "OFF"]   # ON = a development build, OFF = as a release is built
+    name: test aids ${{ matrix.hooks }}
+    steps:
+      # the actions are named by commit, so that a moved tag cannot change what runs here
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: CUDA toolkit parts, from NVIDIA's archives (checked by SHA-256)
+        shell: pwsh
+        run: |
+          ./tools/ci_cuda.ps1 -Dest C:\cuda
+          "CUDA_PATH=C:\cuda" >> $env:GITHUB_ENV
+
+      - name: Qt
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06   # v4.5.0
+        with:
+          version: "6.11.3"
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $env:VS = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -version "[17.0,18.0)" -property installationPath | Select-Object -First 1
+          $env:QT_DIR = $env:QT_ROOT_DIR
+          # one CUDA architecture: this checks that the code compiles, it does not make a release
+          cmd /c "tools\build.cmd -DXLAMINA_CUDA_ARCHS=75 -DXLAMINA_TEST_HOOKS=${{ matrix.hooks }}"
+          exit $LASTEXITCODE
+
+      - name: Tests that need no GPU
+        shell: pwsh
+        run: |
+          build\tests\xltest.exe --no-gpu
+          exit $LASTEXITCODE
