@@ -12,6 +12,10 @@
 #include <QString>
 
 #include "stackcore/pipeline.h"
+#include "stackcore/testenv.h"
+
+// a developer or test switch from the environment (testenv.h): always empty in a release
+inline QString testEnv(const char* name) { return QString::fromLocal8Bit(stackcore::test_env(name)); }
 
 struct GpuInfo {
     int index = 0;

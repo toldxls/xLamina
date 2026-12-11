@@ -145,7 +145,7 @@ li.aside { list-style:none; color:var(--dim); }
 </table>
 <p>The three Drop buttons are also in the toolbar; they untick the flagged frames and leave the files alone. <b>Render &gt; Tick all frames</b> puts every frame back.</p>
 <p><b>Render &gt; Check frames</b> (F6, also in the toolbar) finds the flagged frames without rendering: it aligns the ticked frames, fills in the list's lines and colours, and stops. It takes seconds. Drop what it flags, then Render: the render does not align the stack again, it measures only what the dropped frames changed. The same holds from one render to the next as long as the files are the same.</p>
-<p>In the toolbar, Check frames and the three Drop buttons sit in one outline. Check frames is filled while a ticked frame has not been checked, and outlined once every ticked frame has. A Drop button takes its flag's colour when there is a frame of that kind to drop. After a drop, the frame that follows a dropped one is judged across the gap, so it is not flagged for the stack's steady drift. A check measures sharpness on the frames as they are read and a render on the aligned frames, so a frame close to the cutoff can be amber after one and not after the other.</p>
+<p>In the toolbar, Check frames and the three Drop buttons sit in one outline. Check frames is filled while a ticked frame has not been checked, and outlined once every ticked frame has. A Drop button takes its flag's colour when there is a frame of that kind to drop. After a drop, the frame that follows a dropped one is judged across the gap, so it is not flagged for the stack's steady drift. Where the stage moved once and stayed, only the first frame after the move is flagged; a frame that jumped and came back is flagged alone. A check measures sharpness on the frames as they are read and a render on the aligned frames, so a frame close to the cutoff can be amber after one and not after the other.</p>
 <h3>Changing the order, removing rows</h3>
 <ul>
   <li><b>Drag</b> a row to move it. <kbd>Ctrl</kbd> + click and <kbd>Shift</kbd> + click select several rows, which move together.</li>
@@ -857,7 +857,7 @@ li.aside { list-style:none; color:var(--dim); }
 <ul>
   <li><b>Help &gt; Report a problem…</b> saves one file, <code>xLamina-report-…zip</code>, to the Desktop. It holds the logs of this session and the two before it, the PC's details (Windows, processor, memory, graphics cards and driver) and xLamina's settings. It holds no images, and the name of your user folder is replaced. Send that file with a few words on what you did and what you saw.</li>
   <li><b>Help &gt; Open the log folder</b> shows the log files themselves: one per session, the last ten.</li>
-  <li>If xLamina closed by itself or was ended during a render, the next start says so and offers to save the report.</li>
+  <li>If xLamina closed by itself or was ended during a render, the next start says so and offers to save the report. When it closed on an error, it also wrote down where it failed: the report holds that record, and a small dump file stays in the log folder in case it is asked for.</li>
   <li>If the files could not be written (disk full, a file open in another program), the finished images are still shown: use <b>Save as…</b> to keep them somewhere else before the next render.</li>
   <li>After "The graphics driver stopped responding", close xLamina and open it again before rendering.</li>
 </ul>

@@ -1,4 +1,5 @@
 #include "manualshots.h"
+#include "prefs.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -209,7 +210,7 @@ ManualShots::ManualShots(MainWindow& w, const QString& dir) : w_(w), dir_(dir) {
         // the dust map's window, when the run names a dust map (XLAMINA_MANUAL_DUST: any white-background frame): as it
         // opens, and with the sensitivity raised to 1.5 %. Dismissed without setting the map.
         [this, tab, dock] {
-            const QString map = qEnvironmentVariable("XLAMINA_MANUAL_DUST");
+            const QString map = testEnv("XLAMINA_MANUAL_DUST");
             if (map.isEmpty() || !QFileInfo::exists(map)) return;
             QTimer::singleShot(1200, this, [this] {
                 QWidget* d = QApplication::activeModalWidget();

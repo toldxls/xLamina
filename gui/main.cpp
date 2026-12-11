@@ -8,13 +8,17 @@
 
 #include <QMessageBox>
 
+#include "crashdump.h"
 #include "diaglog.h"
 #include "mainwindow.h"
+#ifdef XLAMINA_TEST_HOOKS
 #include "manualshots.h"
+#endif
 #include "prefs.h"
 #include "updater.h"
 
-// xLamina [FOLDER | FILE FILE ...] [--render] [--shots DIR [--every S]] [--bench REPORT.txt [--sample]] [--self-update] [--batch DIR DIR ...]
+// xLamina [FOLDER | FILE FILE ...] [--render] [--batch DIR DIR ...] [--report DIR]
+// The developer aids below exist only in a build with XLAMINA_TEST_HOOKS (tools\build.cmd; a release is built without).
 //   --batch   every argument after it is a folder: render them one after the other with the saved settings, then quit
 //   --render  start a render of FOLDER at once
 //   --render-in S       developer aid: start the render S seconds after opening (the thumbnails' cache fill first)
@@ -38,6 +42,9 @@
 //   --auto-boxes LOG [--click "A;B"] [--quit-after S]   developer aid, off screen: every question and message box is
 //                       written to LOG and answered (the first button named in --click, else its default); the
 //                       program ends S seconds after its start, with the stage line written to the session's log
+//   --check-test LOG    developer aid, off screen: Check frames and the steps named in XLAMINA_CHECK_STEPS, each
+//                       outcome written to LOG (MainWindow::testCheck)
+//   --crash-test KIND   developer aid: two seconds after the start the program fails in the named way (crashdump.h)
 // An exception that reaches the event loop (a slot that ran out of memory converting a whole image, say) ended the
 // program without a word. It is logged and said instead, and the window stays.
 class App : public QApplication {
@@ -68,14 +75,17 @@ int main(int argc, char** argv) {
     app.setApplicationName("xLamina");
     app.setOrganizationName("xLamina");
     DiagLog::open();   // the session's log file, with the machine's details (diaglog.h)
+    CrashDump::install(DiagLog::dir());   // from here on, an error that closes the program is written down (crashdump.h)
     Updater::removeLeftovers();                              // the files an update renamed aside
     QTimer::singleShot(5000, &Updater::removeLeftovers);     // again, once the replaced exe has surely exited
     QIcon icon;
     for (int s : {16, 24, 32, 48, 64, 128, 256}) icon.addFile(QString(":/xlamina-%1.png").arg(s), QSize(s, s));
     app.setWindowIcon(icon);
     applyTheme(appSettings().value("ui/theme", "dark").toString());
+#ifdef XLAMINA_TEST_HOOKS
     for (int i = 1; i < argc; ++i)   // the unattended runs keep every window off the screen
         if (const QString a = QString::fromLocal8Bit(argv[i]); a == "--manual" || a == "--regions" || a == "--sweep-test" || a == "--auto-boxes" || a == "--check-test") { ManualShots::keepOffScreen(); break; }
+#endif
     for (int i = 1; i + 1 < argc; ++i)
         if (QString::fromLocal8Bit(argv[i]) == "--report") {   // the report Help > Report a problem saves, into DIR, with no window
             QString why;
@@ -83,6 +93,7 @@ int main(int argc, char** argv) {
             DiagLog::write(p.isEmpty() ? "report: " + why : "report saved: " + p);
             return p.isEmpty() ? 1 : 0;
         }
+#ifdef XLAMINA_TEST_HOOKS
     for (int i = 1; i + 1 < argc; ++i)
         if (QString::fromLocal8Bit(argv[i]) == "--changelog") {
             const QString text = MainWindow::changelogText();
@@ -106,24 +117,28 @@ int main(int argc, char** argv) {
             const QImage l = readImageViaWindows(QString::fromLocal8Bit(argv[i + 1]), &why), r = readImageViaWindows(QString::fromLocal8Bit(argv[i + 2]), &why);
             double s = 1, m = 0;
             QPointF p;
-            const bool ok = !l.isNull() && !r.isNull() && estimatePlacement(l, r, s, p, &m, qEnvironmentVariableIsSet("XLAMINA_ALIGN_FIXED"));
+            const bool ok = !l.isNull() && !r.isNull() && estimatePlacement(l, r, s, p, &m, (stackcore::test_env("XLAMINA_ALIGN_FIXED") != nullptr));
             QFile f(QString::fromLocal8Bit(argv[i + 3]));
             if (f.open(QIODevice::WriteOnly | QIODevice::Text))
                 f.write(QString("ok %1\nleft %2 %3\nright %4 %5\nscale %6\npos %7 %8\nmatch %9\n%10\n").arg(ok).arg(l.width()).arg(l.height()).arg(r.width()).arg(r.height())
                             .arg(s, 0, 'f', 6).arg(p.x(), 0, 'f', 2).arg(p.y(), 0, 'f', 2).arg(m, 0, 'f', 4).arg(why).toUtf8());
             return ok ? 0 : 1;
         }
+#endif
     MainWindow w;
     w.show();
     bool autoRender = false, sample = false, selfUpdate = false, sweepTest = false;
     QStringList batchDirs, positional;
     QString folder, shots, bench, updatedFrom, hover, manual, report, regions, regionsOut, autoBoxes, autoClick;
     double every = 3, renderIn = -1, zoomTest = 0, quitAfter = 0;
-    QString checkTest;
+    QString checkTest, crashTest;
     for (int i = 1; i < argc; ++i) {
         QString a = QString::fromLocal8Bit(argv[i]);
         if (a == "--batch") { for (++i; i < argc; ++i) batchDirs << QString::fromLocal8Bit(argv[i]); break; }
         else if (a == "--render") autoRender = true;
+        else if (a == "--updated-from" && i + 1 < argc) updatedFrom = QString::fromLocal8Bit(argv[++i]);
+        else if (a == "--report" && i + 1 < argc) report = QString::fromLocal8Bit(argv[++i]);
+#ifdef XLAMINA_TEST_HOOKS
         else if (a == "--render-in" && i + 1 < argc) renderIn = atof(argv[++i]);
         else if (a == "--sample") sample = true;
         else if (a == "--sweep-test") sweepTest = true;
@@ -133,17 +148,19 @@ int main(int argc, char** argv) {
         else if (a == "--shots" && i + 1 < argc) shots = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--bench" && i + 1 < argc) bench = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--every" && i + 1 < argc) every = atof(argv[++i]);
-        else if (a == "--updated-from" && i + 1 < argc) updatedFrom = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--hover" && i + 1 < argc) hover = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--manual" && i + 1 < argc) manual = QString::fromLocal8Bit(argv[++i]);
-        else if (a == "--report" && i + 1 < argc) report = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--regions" && i + 1 < argc) regions = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--regions-out" && i + 1 < argc) regionsOut = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--auto-boxes" && i + 1 < argc) autoBoxes = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--click" && i + 1 < argc) autoClick = QString::fromLocal8Bit(argv[++i]);
         else if (a == "--quit-after" && i + 1 < argc) quitAfter = atof(argv[++i]);
+        else if (a == "--crash-test" && i + 1 < argc) crashTest = QString::fromLocal8Bit(argv[++i]);
+#endif
         else { folder = a; positional << a; }
     }
+#ifdef XLAMINA_TEST_HOOKS
+    if (!crashTest.isEmpty()) QTimer::singleShot(2000, &app, [crashTest] { CrashDump::test(crashTest); });
     if (!autoBoxes.isEmpty()) {
         // every question and message box: its text and buttons to the file, then the first button named in --click
         // (texts separated by ';') or, failing that, its default button. A file window is closed. --quit-after ends the run.
@@ -176,14 +193,15 @@ int main(int argc, char** argv) {
     }
     if (quitAfter > 0) QTimer::singleShot((int)(quitAfter * 1000), &app, [&w] {
         DiagLog::write(QString("--quit-after: stage \"%1\"").arg(w.testStage()));
-        if (!qEnvironmentVariable("XLAMINA_TEST_OUT").isEmpty()) {
-            QFile f(qEnvironmentVariable("XLAMINA_TEST_OUT"));
+        if (!testEnv("XLAMINA_TEST_OUT").isEmpty()) {
+            QFile f(testEnv("XLAMINA_TEST_OUT"));
             if (f.open(QIODevice::Append | QIODevice::Text)) f.write(("END: " + w.testStage() + "\n").toUtf8());
         }
         QCoreApplication::exit(0);
     });
-    if (!updatedFrom.isEmpty()) w.notifyUpdated(updatedFrom);
     if (selfUpdate) QMetaObject::invokeMethod(&w, &MainWindow::selfUpdate, Qt::QueuedConnection);
+#endif
+    if (!updatedFrom.isEmpty()) w.notifyUpdated(updatedFrom);
     // a folder, or several image files (a stack of just those: files dropped onto the program's icon arrive this way)
     if (positional.size() > 1 && !QFileInfo(positional.first()).isDir()) w.openFiles(positional);
     else if (!folder.isEmpty()) { if (QFileInfo(folder).isDir()) w.openFolder(folder); else w.openFiles({folder}); }
@@ -194,6 +212,7 @@ int main(int argc, char** argv) {
         QObject::connect(bt, &QTimer::timeout, &w, [&w, bt] { if (!w.batchRunning()) { bt->stop(); QTimer::singleShot(1500, &w, &QWidget::close); } });
         QTimer::singleShot(1000, bt, [bt] { bt->start(500); });
     }
+#ifdef XLAMINA_TEST_HOOKS
     if (renderIn >= 0) QTimer::singleShot((int)(renderIn * 1000), &w, &MainWindow::render);
     if (!bench.isEmpty()) QMetaObject::invokeMethod(&w, [&w, sample, bench] { w.autoBenchmark(sample, bench); }, Qt::QueuedConnection);
     if (!manual.isEmpty()) new ManualShots(w, manual);   // grabs for docs/manual, then quits (manualshots.h)
@@ -218,5 +237,6 @@ int main(int argc, char** argv) {
         t->setObjectName("shots");
         t->start((int)(every * 1000));
     }
+#endif
     return app.exec();
 }

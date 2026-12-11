@@ -1,4 +1,5 @@
 #include "stackcore/streamer.h"
+#include "stackcore/testenv.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -300,7 +301,7 @@ StreamerStats stream_frames(const std::vector<std::filesystem::path>& paths, con
     }
     // developer aid: STACKER_FAULT_READ=N reports a read error in the N-th pass of the process (1 = the alignment's
     // read, 2 = pass 1, 3 = pass 2, 4 = pass 3), to test that every pass's errors end the job
-    if (const char* fr = getenv("STACKER_FAULT_READ")) {
+    if (const char* fr = stackcore::test_env("STACKER_FAULT_READ")) {
         static std::atomic<int> pass{0};
         if (++pass == atoi(fr) && !paths.empty())
             st.errors.push_back(paths[std::min<size_t>(4, paths.size() - 1)].filename().string() + ": injected read fault (STACKER_FAULT_READ)");

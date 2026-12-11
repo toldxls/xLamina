@@ -132,7 +132,7 @@ QString takeUnfinished() {
 void open() {
     QMutexLocker lk(&g_m);
     if (g_file.isOpen()) return;
-    const QString ini = qEnvironmentVariable("XLAMINA_SETTINGS");
+    const QString ini = testEnv("XLAMINA_SETTINGS");
     g_dir = !ini.isEmpty() ? QFileInfo(ini).absoluteDir().filePath("logs")
                            : QDir(qEnvironmentVariable("LOCALAPPDATA", QDir::homePath())).filePath("xLamina/logs");
     QDir().mkpath(g_dir);

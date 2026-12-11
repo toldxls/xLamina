@@ -1,5 +1,6 @@
 // The pipeline as a library (see pipeline.h). Grown out of stackcli's commands.
 #include "stackcore/pipeline.h"
+#include "stackcore/testenv.h"
 
 #include <cuda_runtime.h>
 
@@ -1113,7 +1114,7 @@ int run_pass1(const Pass1Options& po, Pass1& P) {
                 // depth map, differ run to run with two streams and the frame cache (FINDINGS 38)
                 // STACKER_FLAT_DEBUG=DIR: the chain's stages on the first GPU, snapshotted on the stream (device copies,
                 // no extra host syncs that would change the timing) and written to DIR as .f32 after the stage
-                const char* dbg = getenv("STACKER_FLAT_DEBUG");
+                const char* dbg = stackcore::test_env("STACKER_FLAT_DEBUG");
                 const char* dbg_names[5] = {"ga", "blur1", "lap", "blur2", "flat"};
                 float* dbg_buf = nullptr;
                 int dbg_n = 0;
@@ -2573,7 +2574,7 @@ static int fuse_from_pass1(StackOptions& so, Pass1& P, bool release_volume, std:
         if (!P.flat.empty()) write_raw(od / "flat.f32", P.flat.data(), P.flat.size());   // depth-resolution grid (stack.txt: w, h x depth fraction)
         write_raw(od / "depth_smooth.f32", Ds.data(), Ds.size());
         write_raw(od / "conf.f32", R.conf.data(), R.conf.size());
-        if (getenv("STACKER_C_DEBUG")) {   // C's selection per pyramid level: the chosen frame (int16) and its energy (f32), level sizes in stack.txt
+        if (stackcore::test_env("STACKER_C_DEBUG")) {   // C's selection per pyramid level: the chosen frame (int16) and its energy (f32), level sizes in stack.txt
             CK(cudaSetDevice(prim));
             for (int l = 0; l < P.fp.levels - 1; ++l) {
                 size_t m = (size_t)P.dst.shapes[l].w * P.dst.shapes[l].h;
@@ -3420,6 +3421,20 @@ int run_align(AlignOptions& ao, AlignOut& A) {
     const double fx = (double)w / W, fy = (double)h / H;
     auto t_all = std::chrono::steady_clock::now();
 
+    // Every frame's luma is held in the PC's memory for the pairs (6 MB for a frame of 24 Mpx). A check takes any
+    // number of frames, so a stack too long for the memory is refused here with the figures: allocating first left
+    // the PC paging, or the job ending on "bad allocation".
+    {
+        const size_t per = ((size_t)w * h + H) * sizeof(float), keep = (size_t)1 << 30, free0 = host_memory_free();
+        if (free0 && (size_t)N * per + keep > free0) {
+            char msg[240];
+            snprintf(msg, sizeof msg, "The alignment of %d frames needs %.1f GB of memory (RAM) and %.1f GB is free: about %d frames fit.",
+                     N, N * per / 1e9, free0 / 1e9, free0 > keep ? (int)((free0 - keep) / per) : 0);
+            logf("%s", msg);
+            note_fail(Fail::HostMemory, msg);
+            return 1;
+        }
+    }
     // ---- pass 0: luma at the align scale, for every frame, to the host
     std::vector<float> luma_stack((size_t)N * w * h);
     std::vector<float> rows_all((size_t)N * H);   // each frame's row-mean luma at full resolution (banding, FINDINGS 51)
@@ -3590,7 +3605,7 @@ int run_align(AlignOptions& ao, AlignOut& A) {
         if (!hooks.cancelled()) if (int r = stream_fail(st)) return r;
         logf("align: %d frames %dx%d -> luma %dx%d in %.2f s%s%s\n", (int)todo.size(), W, H, w, h, st.seconds, source_note(st).c_str(),
              A.memo_frames ? ("; " + std::to_string(A.memo_frames) + " more measured before").c_str() : "");
-        if (getenv("STACKER_MEM_DEBUG"))
+        if (stackcore::test_env("STACKER_MEM_DEBUG"))
             for (int d : devs) { size_t fr, tot; cudaSetDevice(d); cudaMemGetInfo(&fr, &tot); logf("  [mem] GPU %d after pass 0: %.2f GB free", d, fr / 1e9); }
         if (hooks.cancelled()) return 3;
     }
@@ -3599,9 +3614,13 @@ int run_align(AlignOptions& ao, AlignOut& A) {
         // program), it is given up and the job goes on as it would without one
         const size_t need = todo.size() * ((size_t)w * h + H + dn) * sizeof(float);
         const size_t free_now = host_memory_free();
-        if (free_now && free_now < need + ((size_t)8 << 30)) {   // (8 GB: what the frame cache leaves the job at the least)
+        // New measurements are kept when 4 GB stays free beside them: the frames resident in memory leave the job
+        // 8 GB, and the memo takes the place of the luma stack this function frees. When they do not fit, this run
+        // goes on without the memo and what it holds stays for a later one; with nothing new to keep it is used as
+        // it is. (Before: given up whenever under 8 GB was free, which on a PC with 16 GB was every run.)
+        if (free_now && need > 0 && free_now < need + ((size_t)4 << 30)) {
             logf("  the alignment's measurements are not kept for the next run (%.1f GB of memory free)\n", free_now / 1e9);
-            memo->clear();
+            if (free_now < ((size_t)2 << 30)) memo->clear();   // (what it holds is wanted back too)
             memo = nullptr;
         }
     }
@@ -3770,7 +3789,7 @@ int run_align(AlignOptions& ao, AlignOut& A) {
         builds[d] = caches[d].builds;
     }
     for (int d : devs) if (!worker_err[d].empty()) { logf("GPU %d: %s\n", d, worker_err[d].c_str()); return 1; }
-    if (getenv("STACKER_MEM_DEBUG"))
+    if (stackcore::test_env("STACKER_MEM_DEBUG"))
         for (int d : devs) { size_t fr, tot; cudaSetDevice(d); cudaMemGetInfo(&fr, &tot); logf("  [mem] GPU %d after pairs: %.2f GB free, %d pyramid builds", d, fr / 1e9, builds[d]); }
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pairs).count();
     {

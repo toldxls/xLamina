@@ -1,4 +1,7 @@
 #include "mainwindow.h"
+#include "crashdump.h"
+#include "prefs.h"
+#include "stackcore/frame_flags.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -81,6 +84,8 @@ static const int kMaxRecent = 8;
 static const QColor kShiftedColor(230, 80, 80), kSoftColor(235, 160, 40), kWarpedColor(170, 130, 255);
 // a row of the frame list that is the dust map in use (a file of the open folder): listed, grey, never stacked
 static const int kDustRowRole = Qt::UserRole + 1;
+// a frame row flagged shifted: how far its step lay from the stack's usual one when it was last measured (QPointF, px)
+static const int kJumpRole = Qt::UserRole + 2;
 
 namespace {
 // The wheel changes a setting only when that setting has the keyboard focus (it was clicked or tabbed to). With the
@@ -121,7 +126,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(&worker_, &Worker::progress, this, &MainWindow::onProgress);
     connect(worker_.player(), &LivePlayer::previewReady, this, &MainWindow::onPreview);   // converted off the GUI thread
     connect(worker_.player(), &LivePlayer::view, this, &MainWindow::onLiveView);   // paced, in stack order (0.6.32)
-    if (qEnvironmentVariableIsSet("XLAMINA_LOG_VIEWS")) connect(worker_.player(), &LivePlayer::passStats, this, &MainWindow::onLog);   // developer aid
+    if ((stackcore::test_env("XLAMINA_LOG_VIEWS") != nullptr)) connect(worker_.player(), &LivePlayer::passStats, this, &MainWindow::onLog);   // developer aid
     connect(view_, &ImageView::viewChanged, this, &MainWindow::updateViewWindow);
     connect(view_, &ImageView::measured, this, [this](QString len) {
         note(QString("Measured: %1 (%2 line%3 on the image; View > Clear measurements removes them)").arg(len).arg(view_->measureCount()).arg(view_->measureCount() == 1 ? "" : "s"), 10000);
@@ -202,12 +207,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // down): said once at the next start, with the way to send the details (not modal: unattended runs go on)
     QTimer::singleShot(900, this, [this] {
         const QString u = DiagLog::takeUnfinished();
-        if (u.isEmpty()) return;
-        onLog("Last time: " + u);
-        DiagLog::write("the previous session did not finish: " + u);
-        QMessageBox* box = new QMessageBox(QMessageBox::Information, "xLamina",
-                                           QString("xLamina did not finish its last job:\n%1.\n\nIf it closed by itself or stopped responding, "
-                                                   "Save a report puts the details in one file to send.").arg(u), QMessageBox::Ok, this);
+        const QString c = CrashDump::takeLast();   // what the program wrote down when it closed on an error (crashdump.h)
+        if (u.isEmpty() && c.isEmpty()) return;
+        if (!c.isEmpty()) {
+            onLog("Last time xLamina closed on an error.");
+            DiagLog::write("the previous session closed on an error:\n" + c);
+        }
+        if (!u.isEmpty()) {
+            onLog("Last time: " + u);
+            DiagLog::write("the previous session did not finish: " + u);
+        }
+        const QString text = c.isEmpty() ? QString("xLamina did not finish its last job:\n%1.\n\nIf it closed by itself or stopped responding, "
+                                                   "Save a report puts the details in one file to send.").arg(u)
+                             : u.isEmpty() ? QString("xLamina closed on an error last time.\n\nSave a report puts the details in one file to send.")
+                                           : QString("xLamina closed on an error during its last job:\n%1.\n\nSave a report puts the details in one file to send.").arg(u);
+        QMessageBox* box = new QMessageBox(QMessageBox::Information, "xLamina", text, QMessageBox::Ok, this);
         QPushButton* rep = box->addButton("Save a report…", QMessageBox::ActionRole);
         connect(rep, &QPushButton::clicked, this, [this] { reportProblem(); });
         box->setAttribute(Qt::WA_DeleteOnClose);
@@ -2240,7 +2254,7 @@ void MainWindow::onLiveView(int k, QImage image, QRect win, QSize full) {
     if (image.isNull() || (bench_ && bench_->running()) || k < 0 || k >= jobItems_.size()) return;
     if (!worker_.running()) return;   // a view that was under way when the job ended: what the job left on show stays
     liveItem_ = jobItems_[k];   // the job's frame -> its row (rows may be reordered or duplicated)
-    static const bool logViews = qEnvironmentVariableIsSet("XLAMINA_LOG_VIEWS");   // developer aid: the sweep's order and pace in the log
+    static const bool logViews = (stackcore::test_env("XLAMINA_LOG_VIEWS") != nullptr);   // developer aid: the sweep's order and pace in the log
     if (logViews) onLog(QString("view: frame %1 at %2 ms, %3x%4 of %5x%6 at (%7,%8)").arg(k).arg(elapsed_.elapsed()).arg(image.width()).arg(image.height()).arg(full.width()).arg(full.height()).arg(win.x()).arg(win.y()));
     k = liveItem_->data(Qt::UserRole).toInt();   // the folder's frame
     lastLiveFrame_ = k;
@@ -2552,7 +2566,7 @@ void MainWindow::testCheck(const QString& file) {
         QFile f(file);
         if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + "\n").toUtf8());
     };
-    QString spec = qEnvironmentVariable("XLAMINA_CHECK_STEPS");
+    QString spec = testEnv("XLAMINA_CHECK_STEPS");
     if (spec.isEmpty()) spec = "check;drop;render;render;check";
     auto steps = std::make_shared<QStringList>(spec.split(';', Qt::SkipEmptyParts));
     auto last = std::make_shared<QString>();
@@ -3171,6 +3185,9 @@ QString MainWindow::failureMessage(const JobResultData& d) const {
     if (d.rc == 4 && kind != Fail::HostMemory) kind = Fail::None;   // the cards' memory, said below
     switch (kind) {
     case Fail::HostMemory:
+        if (detail.startsWith("The alignment of"))   // refused before it began, with the figures
+            return detail + QString("\n\nUntick frames, close other programs, or untick \"Keep the frames resident in host memory\" in "
+                                    "File > Preferences > Performance.");
         return QString("This PC ran out of memory (RAM)%1.\n\nClose other programs, untick \"Keep the frames resident in host memory\" in "
                        "File > Preferences > Performance, or render fewer frames. Half resolution (Output) needs a quarter of the memory.").arg(during);
     case Fail::GpuFault:
@@ -3330,7 +3347,7 @@ void MainWindow::setStage(const QString& text) {
 void MainWindow::onLog(QString line) {
     log_->appendPlainText(line);
     // developer aid: XLAMINA_LOG=C:\x\gui.log mirrors the Log tab to a file (unattended runs)
-    static const QString path = qEnvironmentVariable("XLAMINA_LOG");
+    static const QString path = testEnv("XLAMINA_LOG");
     if (!path.isEmpty()) {
         QFile f(path);
         if (f.open(QIODevice::Append | QIODevice::Text)) { f.write(line.toUtf8()); f.write("\n"); }
@@ -3415,42 +3432,51 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
     else if ((int)A.sharp.size() == n) sharp = stackcore::frame_sharpness(A.sharp, softCutoff_->value());
     const bool haveSharp = sharp.threshold > 0;
     const bool haveRs = A.rs_bands > 0 && (int)A.rs_px.size() == n, haveBand = (int)A.band_pct.size() == n;
-    QVector<double> step(n, 0.0), sstep(n, 0.0);
+    QVector<double> step(n, 0.0), sstep(n, 0.0), dx(n, 0.0), dy(n, 0.0);
     for (int k = 1; k < n; ++k) {
         const Similarity &a = A.T[k - 1], &b = A.T[k];
-        step[k] = std::hypot(b.tx - a.tx, b.ty - a.ty);
+        dx[k] = b.tx - a.tx;
+        dy[k] = b.ty - a.ty;
+        step[k] = std::hypot(dx[k], dy[k]);
         double sa = std::hypot(a.zr, a.zi), sb = std::hypot(b.zr, b.zi);
         sstep[k] = 100.0 * (sb / sa - 1);
     }
     // gap[k]: how many frames of the list the step to frame k spans: 1 + the frame rows between it and the job's frame
     // before it (unticked by hand or by the Drop buttons) + the removed rows that sat between the two in the folder.
     // The stack's drift from frame to frame adds up across a gap, so a step is judged against that many frames of it.
-    // (Judged as a step between neighbours, the frame after a dropped one was flagged shifted by the next check, the
-    // one after that by the check after, and so on down the stack.)
+    // jump[k]: the jumps the flagged frames in that gap carried when they were last measured (kJumpRole). Where the
+    // stage moved at one of them and stayed, the step across the gap still holds that move, and frame k is not the
+    // one that jumped. (Without it a stage bumped once flagged the next frame after every drop, down the stack.)
     QVector<int> gap(n, 1);
+    QVector<QPointF> jump(n);
+    QVector<char> hasJump(n, 0);
     for (int k = 1; k < n; ++k) {
+        auto between = [&](QListWidgetItem* o) {
+            ++gap[k];
+            if (const QVariant j = o->data(kJumpRole); j.isValid()) { jump[k] += j.toPointF(); hasJump[k] = 1; }
+        };
         const int ra = frameList_->row(items[k - 1]), rb = frameList_->row(items[k]);
         if (ra >= 0 && rb > ra)
             for (int r = ra + 1; r < rb; ++r) {
                 QListWidgetItem* o = frameList_->item(r);
-                if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) ++gap[k];
+                if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) between(o);
             }
         const int ia = items[k - 1]->data(Qt::UserRole).toInt(), ib = items[k]->data(Qt::UserRole).toInt();
-        for (QListWidgetItem* o : parked_) if (const int i = o->data(Qt::UserRole).toInt(); i > std::min(ia, ib) && i < std::max(ia, ib)) ++gap[k];   // (either way round: the list may be sorted backwards)
+        for (QListWidgetItem* o : parked_)   // (either way round: the list may be sorted backwards)
+            if (const int i = o->data(Qt::UserRole).toInt(); i > std::min(ia, ib) && i < std::max(ia, ib)) between(o);
     }
-    // robust limit on the shift step per frame: median + 4 x 1.4826 MAD, at least 0.5 px above the median
-    QVector<double> v;
-    for (int k = 1; k < n; ++k) v << step[k] / gap[k];
-    std::sort(v.begin(), v.end());
-    double med = v[v.size() / 2];
-    QVector<double> dev;
-    // (each step's distance from the drift across its gap, on the scale of one frame's scatter: with every gap alike,
-    // as when every fifth frame is ticked, the limit sits where it does for neighbours)
-    for (int k = 1; k < n; ++k) dev << std::abs(step[k] - gap[k] * med) / std::sqrt((double)gap[k]);
-    std::sort(dev.begin(), dev.end());
-    double mad = 1.4826 * dev[dev.size() / 2];
-    const double slack = std::max(4 * mad, 0.5);
-    auto limit = [&](int k) { return gap[k] * med + slack * std::sqrt((double)gap[k]); };   // the drift adds up; the scatter as its root
+    // The shift flag (frame_flags.h): each step against the stack's usual one across its gap. A step over the limit
+    // is not flagged when it is the jump a dropped frame carried (cleared 1), or the way back of the frame before,
+    // which jumped and is the one flagged (cleared 2: both rows were red before, and Drop shifted took the good one).
+    std::vector<stackcore::ShiftStep> ss(n);
+    for (int k = 1; k < n; ++k) ss[k] = {dx[k], dy[k], gap[k], hasJump[k] != 0, jump[k].x(), jump[k].y()};
+    const stackcore::ShiftFlags sf = stackcore::shift_flags(ss);
+    const std::vector<char>&shifted = sf.shifted, &cleared = sf.cleared;
+    const std::vector<double>& off = sf.off;
+    const double med = sf.median_step;
+    auto limit = [&](int k) { return sf.limit(k); };
+    // a flagged row keeps how far its step lay from the drift, for the check that follows when it has been dropped
+    for (int k = 0; k < n; ++k) items[k]->setData(kJumpRole, shifted[k] ? QVariant(QPointF(sf.rx[k], sf.ry[k])) : QVariant());
     // the warped outliers (FINDINGS 51): the band-to-band displacement far above the stack's, the same robust rule,
     // at least 2 px above the median (the 8-band correction is too coarse for a frame shaken that hard)
     double warpThr = 0;
@@ -3484,7 +3510,7 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         } else {
             it->setText(QString("%1\nΔ %2 px  %3 %%4%5").arg(name).arg(step[k], 0, 'f', 2).arg(sstep[k], 0, 'f', 3).arg(sharpTxt).arg(rsTxt));
         }
-        bool flag = k > 0 && step[k] > limit(k);
+        bool flag = shifted[k] != 0;
         const bool warped = haveRs && A.rs_px[k] > warpThr;
         // red = the position jumped (wobble), amber = blurred (soft), violet = warped (rolling shutter); the first that applies
         it->setForeground(flag ? QBrush(kShiftedColor) : soft ? QBrush(kSoftColor) : warped ? QBrush(kWarpedColor) : QBrush());
@@ -3505,8 +3531,12 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         else {
             // (across dropped frames the step and its limit are those of the whole gap)
             const QString from = gap[k] > 1 ? QString("the last ticked frame, %1 back").arg(gap[k]) : QString("the frame before");
-            tip += line("Shift from " + from, QString("%1 px").arg(step[k], 0, 'f', 2),
-                        QString(flag ? "over the limit of %1 px" : "limit %1 px").arg(limit(k), 0, 'f', 2), flag ? &kShiftedColor : nullptr);
+            const QString offTxt = QString("%1 px off the stack's usual step").arg(off[k], 0, 'f', 2);
+            const QString shiftNote = flag ? offTxt + QString(", over the limit of %1 px").arg(limit(k), 0, 'f', 2)
+                                    : cleared[k] == 1 ? QString("the stage moved at a dropped frame before it")
+                                    : cleared[k] == 2 ? QString("the way back from the frame before")
+                                    : offTxt + QString(", limit %1 px").arg(limit(k), 0, 'f', 2);
+            tip += line("Shift from " + from, QString("%1 px").arg(step[k], 0, 'f', 2), shiftNote, flag ? &kShiftedColor : nullptr);
             tip += line("Size change from " + from, QString("%1 %").arg(sstep[k], 0, 'f', 3), "", nullptr);
         }
         if (hasRatio)
@@ -3525,10 +3555,10 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         if (flag) shifted_ << it;
         if (soft) soft_ << it;
         if (warped) { warped_ << it; ++nWarped; }
-        if (step[k] / gap[k] > worst) { worst = step[k] / gap[k]; worstk = it->data(Qt::UserRole).toInt(); }
+        if (k > 0 && sf.scatter(k) > worst) { worst = sf.scatter(k); worstk = it->data(Qt::UserRole).toInt(); }
         if (soft && (softest < 0 || sharp.ratio[k] < sharp.ratio[softest])) softest = k;
     }
-    wobble_ = QString("wobble: median step %1 px a frame, largest %2 px (%3), %4 flagged")
+    wobble_ = QString("wobble: median step %1 px a frame, furthest from it %2 px (%3), %4 flagged")
                   .arg(med, 0, 'f', 2).arg(worst, 0, 'f', 2).arg(worstk >= 0 ? QFileInfo(frames_[worstk]).fileName() : "-").arg(nWobble);
     if (haveSharp) {
         wobble_ += QString("; sharpness: %1 soft frame%2 (focus energy under %3 of the neighbours')")

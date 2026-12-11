@@ -4,8 +4,16 @@ rem stackcli.exe, the Qt and VC++ runtime files, README and LICENSE. dist\xLamin
 rem files unzipped, ready to run.
 setlocal
 cd /d "%~dp0.."
-call tools\build.cmd
+rem a release is built in its own folder, without the developer and test aids
+set "XL_BUILD=build-release"
+call tools\build.cmd -DXLAMINA_TEST_HOOKS=OFF
 if errorlevel 1 exit /b 1
+rem the automated tests, on this build
+%XL_BUILD%\tests\xltest.exe --ref tests\reference.txt
+if errorlevel 1 ( echo the automated tests failed: no release is made & exit /b 5 )
+rem none of the test aids may be in it
+findstr /m /c:"XLAMINA_CHECK_STEPS" /c:"STACKER_HOST_FREE_GB" /c:"--check-test" /c:"XLAMINA_UPDATE_FEED" %XL_BUILD%\gui\xLamina.exe %XL_BUILD%\cli\stackcli.exe >nul
+if not errorlevel 1 ( echo a test aid is in the release build & exit /b 6 )
 if "%VS%"=="" (
   if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Redist" set "VS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
   if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Redist" set "VS=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
@@ -17,11 +25,11 @@ for /f "tokens=3" %%v in ('findstr /c:"XLAMINA_VERSION" cli\version.h') do set V
 set NAME=xLamina-%VER%-win64
 if exist dist\%NAME% rmdir /s /q dist\%NAME%
 mkdir dist\%NAME%
-copy /y build\cli\stackcli.exe dist\%NAME%\ >nul
+copy /y %XL_BUILD%\cli\stackcli.exe dist\%NAME%\ >nul
 rem LibRaw (raw and DNG frames), when the build has it
-if exist build\cli\raw.dll copy /y build\cli\raw.dll dist\%NAME%\ >nul
-if exist build\gui\xLamina.exe (
-  copy /y build\gui\xLamina.exe dist\%NAME%\ >nul
+if exist %XL_BUILD%\cli\raw.dll copy /y %XL_BUILD%\cli\raw.dll dist\%NAME%\ >nul
+if exist %XL_BUILD%\gui\xLamina.exe (
+  copy /y %XL_BUILD%\gui\xLamina.exe dist\%NAME%\ >nul
   rem only the JPEG plugin, which Save as writes through (image files are read by the engine or by Windows, never by Qt)
   "%QT_DIR%\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-system-d3d-compiler --compiler-runtime --exclude-plugins qsvg,qsvgicon,qgif,qico,qtuiotouchplugin "dist\%NAME%\xLamina.exe" >nul
   if errorlevel 1 ( echo windeployqt failed & exit /b 2 )
@@ -53,6 +61,12 @@ mkdir dist\_zip\xLamina
 xcopy /e /q /y dist\%NAME%\* dist\_zip\xLamina\ >nul
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\_zip\xLamina' -DestinationPath 'dist\%NAME%.zip'"
 rmdir /s /q dist\_zip
+rem the debug information of exactly these exes, kept beside the zip and never shipped: a crash report's lines are
+rem read with it
+if exist dist\%NAME%-symbols rmdir /s /q dist\%NAME%-symbols
+mkdir dist\%NAME%-symbols
+copy /y %XL_BUILD%\gui\xLamina.pdb dist\%NAME%-symbols\ >nul
+copy /y %XL_BUILD%\cli\stackcli.pdb dist\%NAME%-symbols\ >nul
 echo dist\%NAME%.zip
 rem the zip's SHA-256, for the release notes (GitHub states the same digest for the uploaded asset; the updater checks it)
 certutil -hashfile dist\%NAME%.zip SHA256 | findstr /v ":"

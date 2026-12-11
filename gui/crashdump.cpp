@@ -1,0 +1,271 @@
+#include "crashdump.h"
+
+#include <windows.h>
+#include <dbghelp.h>
+
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+#include <thread>
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+
+#include "version.h"
+
+namespace {
+
+// Everything the handler needs is set up at install(): when it runs, the heap may be the thing that broke.
+wchar_t g_dmp[600], g_txt[600];
+LONG g_busy = 0;
+DWORD g_main = 0;
+char g_what[300];   // the text of a C++ exception, when one is at fault
+
+const DWORD kTerminate = 0xE0584C01, kInvalidParameter = 0xE0584C02, kPureCall = 0xE0584C03, kAbort = 0xE0584C04;
+const DWORD kCpp = 0xE06D7363;
+
+const char* nameOf(DWORD code) {
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION: return "access violation";
+    case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
+    case EXCEPTION_INT_DIVIDE_BY_ZERO: return "integer division by zero";
+    case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
+    case EXCEPTION_IN_PAGE_ERROR: return "a page of memory or of a file could not be read";
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "array bounds exceeded";
+    case kCpp: return "a C++ exception that nothing caught";
+    case kTerminate: return "terminate";
+    case kInvalidParameter: return "an invalid parameter in a C runtime call";
+    case kPureCall: return "a pure virtual call";
+    case kAbort: return "abort";
+    }
+    return "exception";
+}
+
+// "xLamina.exe+0x1a2b3c": the module's file name alone (its folder can hold the user's name) and the offset in it
+void place(DWORD64 addr, char* out, size_t cap) {
+    HMODULE h = nullptr;
+    wchar_t path[MAX_PATH];
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)addr, &h) && h) {
+        const DWORD len = GetModuleFileNameW(h, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            const wchar_t* base = path;
+            for (const wchar_t* p = path; *p; ++p) if (*p == L'\\' || *p == L'/') base = p + 1;
+            char name[80] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, base, -1, name, sizeof name - 1, nullptr, nullptr);
+            _snprintf_s(out, cap, _TRUNCATE, "%s+0x%llx", name, (unsigned long long)(addr - (DWORD64)h));
+            return;
+        }
+    }
+    _snprintf_s(out, cap, _TRUNCATE, "0x%llx", (unsigned long long)addr);
+}
+
+// the return addresses up the stack, by the unwind tables every x64 module carries (no symbols, no allocation)
+int walk(const CONTEXT* start, DWORD64* pcs, int cap) {
+    CONTEXT c = *start;
+    int n = 0;
+    __try {
+        while (n < cap && c.Rip) {
+            pcs[n++] = c.Rip;
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+            if (!f) {   // a leaf function: the return address is on top of the stack
+                c.Rip = *(DWORD64*)c.Rsp;
+                c.Rsp += 8;
+            } else {
+                void* handler = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &handler, &frame, nullptr);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+
+// The what() of a thrown C++ object that derives from std::exception, read from the exception record as the
+// compiler lays it out (x64: the offsets are relative to the throwing module).
+struct ThrowInfoRva { unsigned attributes; int unwind, forwardCompat, catchableTypeArray; };
+struct CatchableTypesRva { int n; int types[1]; };
+struct CatchableTypeRva { unsigned properties; int type; int mdisp, pdisp, vdisp; int size; int copy; };
+struct TypeDescriptorRaw { void* vfptr; void* spare; char name[1]; };
+
+void whatOf(const EXCEPTION_RECORD* r) {
+    __try {
+        if (r->ExceptionCode != kCpp || r->NumberParameters < 4) return;
+        const char* object = (const char*)r->ExceptionInformation[1];
+        const char* image = (const char*)r->ExceptionInformation[3];
+        const ThrowInfoRva* ti = (const ThrowInfoRva*)r->ExceptionInformation[2];
+        if (!object || !ti || !image) return;
+        const CatchableTypesRva* arr = (const CatchableTypesRva*)(image + ti->catchableTypeArray);
+        for (int i = 0; i < arr->n && i < 32; ++i) {
+            const CatchableTypeRva* ct = (const CatchableTypeRva*)(image + arr->types[i]);
+            const TypeDescriptorRaw* td = (const TypeDescriptorRaw*)(image + ct->type);
+            if (i == 0) strncpy_s(g_what, td->name, _TRUNCATE);   // at least the type's (decorated) name
+            if (strcmp(td->name, ".?AVexception@std@@") == 0 && ct->pdisp == -1) {
+                const std::exception* e = (const std::exception*)(object + ct->mdisp);
+                strncpy_s(g_what, e->what(), _TRUNCATE);
+                return;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+struct Job { EXCEPTION_POINTERS* ep; DWORD thread; };
+
+// On a thread of its own: the one that failed may have no stack left.
+DWORD WINAPI writer(LPVOID param) {
+    const Job* j = (const Job*)param;
+    const EXCEPTION_RECORD* r = j->ep->ExceptionRecord;
+    static char text[8192];
+    int n = 0;
+    auto add = [&](const char* fmt, ...) {
+        if (n >= (int)sizeof text - 1) return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int k = _vsnprintf_s(text + n, sizeof text - n, _TRUNCATE, fmt, ap);
+        va_end(ap);
+        n = k < 0 ? (int)sizeof text - 1 : n + k;
+    };
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char where[160];
+    place((DWORD64)r->ExceptionAddress, where, sizeof where);
+    add("xLamina %s closed on an error, %04d-%02d-%02d %02d:%02d:%02d\n", XLAMINA_VERSION, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    add("error: %s (code 0x%08lX) at %s\n", nameOf(r->ExceptionCode), r->ExceptionCode, where);
+    if ((r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r->NumberParameters >= 2)
+        add("it %s address 0x%llx\n", r->ExceptionInformation[0] == 1 ? "wrote to" : r->ExceptionInformation[0] == 8 ? "ran code at" : "read", (unsigned long long)r->ExceptionInformation[1]);
+    whatOf(r);
+    if (g_what[0]) add("text: %s\n", g_what);
+    add("thread: %lu%s\n", j->thread, j->thread == g_main ? " (the window's)" : " (a worker)");
+    DWORD64 pcs[48];
+    const int depth = walk(j->ep->ContextRecord, pcs, 48);
+    add("stack:\n");
+    for (int i = 0; i < depth; ++i) {
+        place(pcs[i], where, sizeof where);
+        add("  %s\n", where);
+    }
+    HANDLE f = CreateFileW(g_txt, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD done = 0;
+        WriteFile(f, text, (DWORD)n, &done, nullptr);
+        FlushFileBuffers(f);
+        CloseHandle(f);
+    }
+    f = CreateFileW(g_dmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mei{j->thread, j->ep, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), f,
+                          (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory), &mei, nullptr, nullptr);
+        CloseHandle(f);
+    }
+    return 0;
+}
+
+// The error is written down, then goes on to Windows as it did before (which ends the program and records it in
+// its own event log).
+LONG WINAPI filter(EXCEPTION_POINTERS* ep) {
+    if (InterlockedExchange(&g_busy, 1) == 0) {
+        Job j{ep, GetCurrentThreadId()};
+        HANDLE t = CreateThread(nullptr, 0, writer, &j, 0, nullptr);
+        if (t) {
+            WaitForSingleObject(t, 20000);
+            CloseHandle(t);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The ends that are not exceptions (terminate, abort, the C runtime's own checks) are made into one, so that the
+// same handler sees them with the stack they happened on.
+void noteCurrentException() {
+    if (g_what[0]) return;
+    try {
+        if (std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+    } catch (const std::exception& e) {
+        strncpy_s(g_what, e.what(), _TRUNCATE);
+    } catch (...) {
+        strncpy_s(g_what, "an exception that is not a std::exception", _TRUNCATE);
+    }
+}
+[[noreturn]] void endWith(DWORD code) {
+    RaiseException(code, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    TerminateProcess(GetCurrentProcess(), code);
+    for (;;) {}
+}
+void onTerminate() { noteCurrentException(); endWith(kTerminate); }
+void onAbort(int) { noteCurrentException(); endWith(kAbort); }
+void onPureCall() { endWith(kPureCall); }
+void onInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) { endWith(kInvalidParameter); }
+
+}  // namespace
+
+namespace CrashDump {
+
+void install(const QString& dir) {
+    if (dir.isEmpty() || g_dmp[0]) return;
+    QDir().mkpath(dir);
+    // the newest three dumps stay (this session's would be the fourth)
+    const QFileInfoList old = QDir(dir).entryInfoList({"crash-*.dmp"}, QDir::Files, QDir::Name | QDir::Reversed);
+    for (int i = 2; i < old.size(); ++i) QFile::remove(old[i].absoluteFilePath());
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    const QString dmp = QDir::toNativeSeparators(QDir(dir).filePath(QString::asprintf("crash-%04d%02d%02d-%02d%02d%02d.dmp", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)));
+    const QString txt = QDir::toNativeSeparators(QDir(dir).filePath("last-crash.txt"));
+    if (dmp.size() >= 590 || txt.size() >= 590) return;
+    dmp.toWCharArray(g_dmp);
+    txt.toWCharArray(g_txt);
+    g_main = GetCurrentThreadId();
+    SetUnhandledExceptionFilter(filter);
+    std::set_terminate(onTerminate);   // (per thread in this runtime: a worker's terminate arrives through abort)
+    signal(SIGABRT, onAbort);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_purecall_handler(onPureCall);
+    _set_invalid_parameter_handler(onInvalidParameter);
+    ULONG guarantee = 64 * 1024;   // room to start the writing thread from after a stack overflow on the window's thread
+    SetThreadStackGuarantee(&guarantee);
+}
+
+QString takeLast() {
+    if (!g_txt[0]) return {};
+    QFile f(QString::fromWCharArray(g_txt));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QString text = QString::fromUtf8(f.read(16384)).trimmed();
+    f.close();
+    f.remove();
+    // an exception's text can name a file: its folder is cut (the module lines hold file names only)
+    text.replace(QRegularExpression(R"((?:\b[A-Za-z]:[\\/]|\\\\)[^\r\n]*[\\/])"), "<folder>\\");
+    return text;
+}
+
+#ifdef XLAMINA_TEST_HOOKS
+namespace {
+struct Base {
+    Base() { call(); }
+    virtual ~Base() {}
+    virtual void pure() = 0;
+    void call() { pure(); }
+};
+struct Derived : Base { void pure() override {} };
+#pragma warning(push)
+#pragma warning(disable : 4717)   // (the recursion is the test)
+int deeper(volatile int n) { volatile char pad[4096]; pad[0] = (char)n; return deeper(n + 1) + pad[0]; }
+#pragma warning(pop)
+void thrower() noexcept { throw std::runtime_error("a test exception out of a noexcept function"); }
+}  // namespace
+
+void test(const QString& kind) {
+    if (kind == "null") { volatile int* p = nullptr; *p = 1; }
+    else if (kind == "throw") std::thread([] { throw std::runtime_error("a test exception, C:\\Users\\Someone\\Pictures\\stack one\\IMG_0001.tif could not be read"); }).join();
+    else if (kind == "noexcept") std::thread([] { thrower(); }).join();
+    else if (kind == "abort") abort();
+    else if (kind == "purecall") { Derived d; }
+    else if (kind == "stack") deeper(0);
+}
+#endif
+
+}  // namespace CrashDump

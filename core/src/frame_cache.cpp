@@ -1,4 +1,5 @@
 #include "stackcore/frame_cache.h"
+#include "stackcore/testenv.h"
 
 #include <cuda_runtime.h>
 #include <windows.h>
@@ -90,6 +91,7 @@ void FrameCache::prepare(const std::vector<fs::path>& paths, size_t budget_bytes
 }
 
 size_t host_memory_free() {
+    if (const char* f = stackcore::test_env("STACKER_HOST_FREE_GB")) return (size_t)(atof(f) * 1e9);   // test aid: a PC with little memory
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     return GlobalMemoryStatusEx(&ms) ? (size_t)ms.ullAvailPhys : 0;

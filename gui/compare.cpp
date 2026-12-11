@@ -3994,7 +3994,7 @@ void CompareWindow::compositeDone(std::shared_ptr<JobResultData> data) {
     if (!compositing_) return;
     compositing_ = false;
     // (developer aid: XLAMINA_KEEP_TEMP leaves the copies, to look at an image as it was lined up)
-    if (!compositeTemp_.isEmpty() && !qEnvironmentVariableIsSet("XLAMINA_KEEP_TEMP")) QDir(compositeTemp_).removeRecursively();
+    if (!compositeTemp_.isEmpty() && !(stackcore::test_env("XLAMINA_KEEP_TEMP") != nullptr)) QDir(compositeTemp_).removeRecursively();
     compositeTemp_.clear();
     updateCompositeButton();
     const auto job = data ? data->composite : nullptr;

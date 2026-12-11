@@ -1,4 +1,5 @@
 #include "benchmark.h"
+#include "prefs.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -554,9 +555,9 @@ void BenchmarkDialog::finishSweep() {
 void BenchmarkDialog::autoRun(bool sample, const QString& reportPath) {
     autoReport_ = reportPath;
     // XLAMINA_BENCH_MODE = 0 quick (default), 1 thorough, 2 single run; XLAMINA_BENCH_STARTS = presses of Start
-    int mode = qEnvironmentVariableIntValue("XLAMINA_BENCH_MODE");
+    int mode = testEnv("XLAMINA_BENCH_MODE").toInt();
     for (int i = 0; i < mode_->count(); ++i) if (mode_->itemData(i).toInt() == mode) mode_->setCurrentIndex(i);
-    autoStarts_ = std::max(1, qEnvironmentVariableIntValue("XLAMINA_BENCH_STARTS"));
+    autoStarts_ = std::max(1, testEnv("XLAMINA_BENCH_STARTS").toInt());
     for (int i = 0; i < stack_->count(); ++i) if (stack_->itemData(i).toInt() == (sample ? 1 : 0)) stack_->setCurrentIndex(i);
     QMetaObject::invokeMethod(this, &BenchmarkDialog::startStop, Qt::QueuedConnection);
 }

@@ -191,14 +191,22 @@ GUI Qt 6.11 for MSVC 2022 under `C:\Qt\<version>\msvc2022_64` (the Qt online ins
 newest Qt 6 found there; set `QT_DIR` to choose another.
 
     tools\build.cmd        builds build\gui\xLamina.exe and build\cli\stackcli.exe
-    tools\package.cmd      builds and zips a release into dist\
+    tools\test.cmd         builds, then runs the automated tests (tests\xltest.cpp; half a minute, one GPU)
+    tools\package.cmd      builds a release in build-release\, tests it and zips it into dist\
+
+The tests make their own small stack, render it and compare the alignment, B and C with what is known about the
+scene and with the hashes in `tests\reference.txt`. A change that is meant to alter the render is accepted with
+`tools\test.cmd --update`. A release is built without the developer and test aids (`-DXLAMINA_TEST_HOOKS=OFF`),
+and its debug files go to `dist\xLamina-<version>-win64-symbols`: `tools\crash_lines.py` reads a crash
+record's lines with them.
 
 ## Layout
 
     core/     stackcore, the C++/CUDA engine and the pipeline
     gui/      xLamina, the Qt application
     cli/      stackcli
-    tools/    build and packaging scripts, the icon generator, the M0 hardware benchmark
+    tests/    the automated tests
+    tools/    build, test and packaging scripts, the icon generator, the M0 hardware benchmark
     docs/     the manual (docs/manual)
 
 The engine was ported stage by stage from a Python reference implementation and checked

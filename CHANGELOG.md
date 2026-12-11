@@ -2,6 +2,13 @@
 
 The newest version first. In the program: Help > What's new.
 
+## Next version
+
+- **Shifted frames:** where the stage moved once and stayed, only the first frame after the move is flagged. The frames after it are no longer flagged one by one as frames are dropped. A frame that jumped and came back is flagged alone, without the good frame after it. Steps are compared by direction as well as length.
+- **PCs with 16 to 32 GB of memory:** renders after a check start sooner there too. The alignment's measurements were given up whenever under 8 GB was free.
+- **When xLamina closes on an error:** it writes down where it failed, and the next start says so and offers to save the report, which then holds that record.
+- **Very long stacks:** a check of more frames than the PC's memory holds says so at once, with the number of frames that fit.
+
 ## 1.5.0 (11 December 2026)
 
 - **Check frames** (Render menu, toolbar, F6): finds the shifted, soft and warped frames in seconds, without a render. The list is coloured and the three Drop buttons work as after a render. In the toolbar they sit in one outline, each Drop button in its flag's colour; Check frames is filled while a ticked frame has not been checked.

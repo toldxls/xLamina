@@ -22,6 +22,13 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+# The developer and test aids: the GUI's unattended options, the manual's screen grabs, the environment switches that
+# fake a fault or a small PC. On for development; a release is built without them (tools\package.cmd).
+option(XLAMINA_TEST_HOOKS "Build the developer and test aids in" ON)
+if(XLAMINA_TEST_HOOKS)
+  add_compile_definitions(XLAMINA_TEST_HOOKS)
+endif()
+
 # CCCL (thrust/cub) wants MSVC's conforming preprocessor
 if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>)
@@ -31,6 +38,12 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/guard:cf>)
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/guard:cf>)
   add_link_options(/guard:cf)
+  # Debug information beside each exe (xLamina.pdb, stackcli.pdb: kept with a release, never shipped), so that a crash
+  # on a user's PC can be traced to a line. The code is the same: /OPT:REF and /OPT:ICF stay as a release has them,
+  # and the exe names its .pdb without the folder it was built in.
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Z7>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Z7>)
+  add_link_options(/DEBUG /OPT:REF /OPT:ICF /PDBALTPATH:%_PDB%)
 endif()
 
 # Camera raw and DNG frames (on hold, off by default: written but never built or tested, FINDINGS Open items):
@@ -60,6 +73,7 @@ endif()
 add_subdirectory(core)
 add_subdirectory(cli)
 add_subdirectory(tools/m0)
+add_subdirectory(tests)
 
 # the GUI needs Qt 6 (Widgets, Network for the update check); set CMAKE_PREFIX_PATH to its install, e.g. C:/Qt/6.11.3/msvc2022_64
 find_package(Qt6 COMPONENTS Widgets Network QUIET)

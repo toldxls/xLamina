@@ -1,4 +1,5 @@
 #include "worker.h"
+#include "prefs.h"
 
 #include "diaglog.h"
 
@@ -258,7 +259,7 @@ void Worker::launch(std::shared_ptr<JobOptions> jo, std::shared_ptr<JobResultDat
         };
         player_->begin();
         // timing experiments: XLAMINA_NOVIEW=1 drops the per-frame view, XLAMINA_NOPREVIEW=1 the building maps
-        const bool noView = getenv("XLAMINA_NOVIEW"), noPreview = getenv("XLAMINA_NOPREVIEW");
+        const bool noView = stackcore::test_env("XLAMINA_NOVIEW"), noPreview = stackcore::test_env("XLAMINA_NOPREVIEW");
         if (!quiet) {   // the floats go off the engine's threads in pooled buffers (see FloatImage)
             hooks.preview = [this](const std::string& name, const float* rgb, int w, int h) {
                 player_->pushPreview(QString::fromStdString(name), take(rgb, (size_t)w * h * 3), w, h);   // converted off the GUI thread
@@ -270,7 +271,7 @@ void Worker::launch(std::shared_ptr<JobOptions> jo, std::shared_ptr<JobResultDat
             if (liveDown == 1 && viewWindow_) { hooks.view_window = viewWindow_; hooks.view_max_px = viewMaxPx_; }
             if (noView) hooks.frame = nullptr;
             if (noPreview) hooks.preview = nullptr;
-            if (getenv("XLAMINA_NOOPHOOKS")) {   // the GPU-side preview work without the host side
+            if (stackcore::test_env("XLAMINA_NOOPHOOKS")) {   // the GPU-side preview work without the host side
                 hooks.frame = [](int, const uint32_t*, int, int, const stackcore::ViewWindow&) {};
                 hooks.preview = [](const std::string&, const float*, int, int) {};
             }
@@ -301,6 +302,7 @@ void Worker::launch(std::shared_ptr<JobOptions> jo, std::shared_ptr<JobResultDat
         }
         data->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         data->fail = stackcore::take_fail();
+        if (data->fail.kind == stackcore::Fail::HostMemory) memo_.clear();   // the memory the kept measurements hold goes back before the next try
         {
             std::lock_guard<std::mutex> lk(*guard);
             data->stage = *lastStage;

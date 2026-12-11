@@ -18,6 +18,7 @@
 //   stackcli depth  VOLDIR --out DIR [--crop X0,Y0,W,H] [--gpu N] [--dirs 8] ...
 //                                                  SGM depth from a `fold --volume` output (tools/validate/check_depth.py)
 #include <cuda_runtime.h>
+#include "stackcore/testenv.h"
 
 #include <algorithm>
 #include <chrono>
@@ -802,7 +803,7 @@ static int cmd_run(int argc, char** argv) {
     // developer aid: STACKER_BALLAST_GB=N holds N GB of every GPU for the length of the run, to see how a job goes on
     // a card with that much less memory (a 12 GB card with 6 held stands in for a 6 GB one)
     struct Ballast { std::vector<std::pair<int, void*>> held; ~Ballast() { for (auto& h : held) { cudaSetDevice(h.first); cudaFree(h.second); } } } ballast;
-    if (const char* b = getenv("STACKER_BALLAST_GB")) {
+    if (const char* b = stackcore::test_env("STACKER_BALLAST_GB")) {
         int n = 0;
         cudaGetDeviceCount(&n);
         for (int d = 0; d < n; ++d) {
@@ -980,10 +981,12 @@ int main(int argc, char** argv) {
         try { return cmd_align(argc, argv); }
         catch (const std::exception& e) { fprintf(stderr, "align failed: %s\n", e.what()); return 1; }
     }
+#ifdef XLAMINA_TEST_HOOKS
     if (cmd == "alignmemo") {
         try { return cmd_alignmemo(argc, argv); }
         catch (const std::exception& e) { fprintf(stderr, "alignmemo failed: %s\n", e.what()); return 1; }
     }
+#endif
     if (cmd == "region") {
         try { return cmd_region(argc, argv); }
         catch (const std::exception& e) { fprintf(stderr, "region failed: %s\n", e.what()); return 1; }

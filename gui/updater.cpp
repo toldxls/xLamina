@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "prefs.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -29,7 +30,7 @@ const char* kAside = ".old";   // a replaced file's suffix until the next start
 QString feedUrl() {
     // developer override: XLAMINA_UPDATE_FEED=file:///C:/x/latest.json (the GitHub JSON shape, pointing at a local
     // zip) rehearses an update without a release
-    QString f = qEnvironmentVariable("XLAMINA_UPDATE_FEED");
+    QString f = testEnv("XLAMINA_UPDATE_FEED");
     return f.isEmpty() ? QString(kFeed) : f;
 }
 
@@ -106,7 +107,7 @@ void Updater::check() {
         if (!versionShape.match(rel.version).hasMatch()) { emit failed("The release feed names an unusable version."); return; }
         const QString home = "https://github.com/toldxls/xLamina/";
         if (!rel.page.startsWith(home)) rel.page = home + "releases";
-        const bool rehearsal = !qEnvironmentVariable("XLAMINA_UPDATE_FEED").isEmpty();
+        const bool rehearsal = !testEnv("XLAMINA_UPDATE_FEED").isEmpty();
         if (!rel.url.isEmpty() && !rel.url.startsWith(home + "releases/download/") && !(rehearsal && rel.url.startsWith("file:///"))) {
             emit failed("The release's download address is not on this project's GitHub page; nothing was downloaded.");
             return;

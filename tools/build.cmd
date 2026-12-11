@@ -1,6 +1,7 @@
 @echo off
 rem Builds xLamina with Visual Studio 2022 Build Tools (or a full VS) and the CUDA toolkit.
-rem Override the locations with the VS and CUDA_PATH environment variables.
+rem Override the locations with the VS and CUDA_PATH environment variables. XL_BUILD names the build folder
+rem (default build; tools\package.cmd builds the release in build-release).
 setlocal
 if "%VS%"=="" (
   if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
@@ -21,6 +22,7 @@ if "%QT_DIR%"=="" (
 )
 cd /d "%~dp0.."
 rem extra arguments go to the configure step, e.g. tools\build.cmd -DXLAMINA_RAW=OFF
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="%QT_DIR%" %*
+if "%XL_BUILD%"=="" set "XL_BUILD=build"
+cmake -S . -B %XL_BUILD% -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="%QT_DIR%" %*
 if errorlevel 1 exit /b 20
-cmake --build build
+cmake --build %XL_BUILD%

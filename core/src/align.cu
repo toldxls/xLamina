@@ -1,4 +1,5 @@
 #include "stackcore/align.h"
+#include "stackcore/testenv.h"
 
 #include <cuComplex.h>
 
@@ -500,7 +501,7 @@ PairResult align_pair(const AlignPyramid& pi, const AlignPyramid& pj, int i, int
     int nl = (int)pi.lv.size(), top = nl - 1;
     std::complex<double> t0 = phase_init(pi.lv[top], pj.lv[top], wk, s);
     double p[6] = {0.0, 0.0, t0.real(), t0.imag(), 1.0, 0.0};
-    static const bool dbg = getenv("STACKER_ALIGN_DEBUG") != nullptr;
+    static const bool dbg = stackcore::test_env("STACKER_ALIGN_DEBUG") != nullptr;
     if (dbg) printf("pair %d:%d phase init t = (%.4f, %.4f) at level %d (%dx%d)\n", i, j, t0.real(), t0.imag(), top, pi.lv[top].w, pi.lv[top].h);
     int it_total = 0;
     double sums[NSUM];
