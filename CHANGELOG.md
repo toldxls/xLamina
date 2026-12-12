@@ -2,13 +2,13 @@
 
 The newest version first. In the program: Help > What's new.
 
-## Next version
+## 1.5.1 (11 December 2026)
 
-- **Shifted frames:** where the stage moved once and stayed, only the first frame after the move is flagged. The frames after it are no longer flagged one by one as frames are dropped. A frame that jumped and came back is flagged alone, without the good frame after it. Steps are compared by direction as well as length. A second copy of a frame is not flagged for standing still.
-- **PCs with 16 to 32 GB of memory:** renders after a check start sooner there too. The alignment's measurements were given up whenever under 8 GB was free.
-- **When xLamina closes on an error:** it writes down where it failed, and the next start says so and offers to save the report, which then holds that record.
-- **Very long stacks:** a check of more frames than the PC's memory holds says so at once, with the number of frames that fit.
-- **Files from someone else:** a damaged TIFF no longer makes Open folder hang. A sweep folder opens only the variants inside it. Release notes in the update window are shown without pictures, and only web links open. Settings are read from your own settings file only. A saved report names no folder outside your profile.
+- **Shifted frames:** after a stage move only the first frame is flagged. A frame that jumped and came back is flagged alone.
+- **PCs with 16 to 32 GB of memory:** renders after a check start sooner.
+- **When xLamina closes on an error:** the next start says so and offers a report.
+- **Very long stacks:** refused at once, with the number of frames that fit.
+- **Safer** with damaged TIFFs, sweep folders and release notes from elsewhere.
 
 ## 1.5.0 (11 December 2026)
 
