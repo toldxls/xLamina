@@ -2,6 +2,10 @@
 
 The newest version first. In the program: Help > What's new.
 
+## 1.6.0 (12 December 2026)
+
+- **Frame graph** (F7, beside Check frames): each frame's shift, sharpness and warp against the shot number, in the list's colours; frames can be dropped on the graph, and a stack set against an earlier one.
+
 ## 1.5.1 (11 December 2026)
 
 - **Shifted frames:** after a stage move only the first frame is flagged. A frame that jumped and came back is flagged alone.

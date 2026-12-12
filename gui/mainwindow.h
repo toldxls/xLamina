@@ -31,6 +31,7 @@
 #include "benchmark.h"
 #include "compare.h"
 #include "depthview.h"
+#include "framegraph.h"
 #include "imageview.h"
 #include "prefs.h"
 #include "sweepdialog.h"
@@ -129,6 +130,10 @@ private slots:
     void dropShifted();   // untick the frames whose shift from the previous frame is an outlier
     void dropSoft();      // untick the frames whose focus energy fell under their neighbours'
     void dropWarped();    // untick the frames whose rolling-shutter displacement is an outlier
+    void frameGraph();    // Render > Frame graph: the flags' numbers against the shot number, and stacks compared
+    void newGraphRun(const QString& source);   // a check or render finished: its numbers kept (one file per opened folder)
+    void syncGraphTicks();                     // the graph's dropped dots follow the list's ticks
+    void clearGraph();
     void frameMenu(const QPoint& pos);
     void tickAllFrames();
     void syncAllFramesBox();   // the master tick above the list mirrors the rows: all, none or some ticked
@@ -208,6 +213,13 @@ private:
     QList<QListWidgetItem*> checkRun_;     // the rows of the running Check frames; checkItems_ takes them when it succeeds
     QList<QListWidgetItem*> checkItems_;   // the rows of the running / last Check frames (the last render keeps jobItems_)
     QToolButton* checkBtn_ = nullptr;      // the toolbar's Check frames: filled while a ticked frame is unchecked, outlined after
+    QToolButton* graphBtn_ = nullptr;      // Graph, beside it: shown once a check or render has measured the frames
+    QAction* graphAct_ = nullptr;
+    QPointer<framegraph::Window> graph_;
+    framegraph::Run graphRun_;             // the numbers of the check or render that labelled the list last
+    QList<QListWidgetItem*> graphItems_;   // its rows, one per point
+    QString graphFile_;                    // the file this folder's measurements are kept in (one per opened folder)
+    int graphSavedN_ = 0;                  // ... and how many frames it holds: a later run with fewer is shown, not kept
     QSet<QListWidgetItem*> labelled_;      // the rows the last check or render measured
     void updateCheckLook();
     QString busyWhat() const { return checking_ ? QStringLiteral("A check is running") : QStringLiteral("A render is running"); }

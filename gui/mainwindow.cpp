@@ -330,6 +330,10 @@ void MainWindow::buildMenus() {
     checkAct_->setToolTip("Find the shifted, soft and warped frames without rendering: the ticked frames are aligned and coloured in the list,\n"
                           "and Drop shifted / soft / warped untick them. Seconds, not a render; the Render that follows does not align again.\n"
                           "The toolbar button is filled while a ticked frame has not been checked.");
+    graphAct_ = render->addAction("Frame &graph", QKeySequence("F7"), this, &MainWindow::frameGraph);
+    graphAct_->setEnabled(false);
+    graphAct_->setToolTip("Each frame's shift, sharpness and warp against its shot number, in the list's colours.\n"
+                          "Frames can be dropped on the graph, and the stack set against another one (another wait between shots).");
     dropShifted_ = render->addAction("Drop s&hifted frames", this, &MainWindow::dropShifted);
     dropShifted_->setEnabled(false);
     dropShifted_->setToolTip("Untick the frames in red: the shift from the previous frame is an outlier (the stage moved); then Render again.");
@@ -565,7 +569,13 @@ void MainWindow::buildUi() {
             sl->addWidget(b);
             return b;
         };
-            checkBtn_ = add(checkAct_, checkButtonStyle());
+        checkBtn_ = add(checkAct_, checkButtonStyle());
+        graphBtn_ = add(graphAct_, QString("QToolButton { background: transparent; border: 1px solid #9a6fe0; border-radius: 4px; padding: 3px 10px; }"
+                                           "QToolButton:hover { background: #7a2fc9; color: white; }"
+                                           "QToolButton:pressed { background: #5d1fa0; color: white; }"));
+        graphBtn_->setText("Graph");
+        graphBtn_->setToolTip("The frames' shift, sharpness and warp against the shot number (F7)");
+        graphBtn_->hide();   // until a check or render has measured the frames
         auto drop = [](const QColor& c) {
             auto rgba = [&c](int a) { return QString("rgba(%1, %2, %3, %4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(a); };
             const bool light = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 150;   // the text that reads on the fill
@@ -891,6 +901,7 @@ void MainWindow::buildUi() {
     connect(softCutoff_, &QDoubleSpinBox::valueChanged, this, [this](double) {   // the list's flags again, from the job that set them
         if (check_ && (int)check_->align.T.size() == checkItems_.size()) labelWobble(check_->align, nullptr, &checkItems_);
         else if (result_ && (int)result_->align.T.size() == jobItems_.size()) labelWobble(result_->align, &result_->result);
+        if (!graphRun_.file.isEmpty()) framegraph::saveRun(graphRun_);   // (the kept numbers with the new soft flags)
     });
     mainForm_ = fl;
     smoothing_ = new QDoubleSpinBox;
@@ -1819,6 +1830,7 @@ void MainWindow::openFolder(const QString& dir, const QStringList& only) {
     dropShifted_->setEnabled(false);
     dropSoft_->setEnabled(false);
     dropWarped_->setEnabled(false);
+    clearGraph();
     resetListHistory();   // its states and the parked rows refer to the rows about to go
     frameList_->clear();
     liveItem_ = markedItem_ = nullptr;   // the rows they pointed at are gone
@@ -2652,6 +2664,28 @@ void MainWindow::testCheck(const QString& file) {
                 if (l->text().remove('&').startsWith(f.value(1))) log(QString("label \"%1\": %2").arg(l->text(), l->toolTip().section('\n', 0, 0)));
         }
         else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
+        // the frame graph: graph,NAME opens it and saves its picture; graphhover,K,NAME the same with the mouse over
+        // point K; graphcompare,I picks the I-th entry under Compare with and logs the table; graphdrop,K,... drops
+        // those points (graphtick,K,... ticks them again)
+        else if (c == "graph" || c == "graphhover") {
+            frameGraph();
+            if (graph_) {
+                graph_->resize(1280, 960);
+                QCoreApplication::processEvents();   // (its layout settled before the picture)
+                if (c == "graphhover") graph_->testHover(f.value(1).toInt());
+                graph_->grab().save(QFileInfo(file).absoluteDir().filePath(f.value(c == "graph" ? 1 : 2) + ".png"));
+                log(QString("%1: %2 points, file %3").arg(c).arg(graph_->live().pts.size()).arg(QFileInfo(graph_->live().file).fileName()));
+            } else log(c + ": no graph");
+        }
+        else if (c == "graphcompare" && (frameGraph(), graph_)) { graph_->testCompare(f.value(1).toInt()); log("graphcompare:\n" + graph_->testTable()); }
+        else if ((c == "graphdrop" || c == "graphtick") && graph_) {
+            QList<int> ks;
+            for (const QString& k : f.mid(1)) ks << k.toInt();
+            emit graph_->setTicks(ks, c == "graphtick");
+            int dropped = 0;
+            for (const auto& p : graph_->live().pts) dropped += !p.ticked;
+            log(QString("%1: %2 ticked in the list, %3 hollow on the graph").arg(c).arg(ticked()).arg(dropped));
+        }
     });
     t->start(400);
 }
@@ -3587,6 +3621,52 @@ void MainWindow::labelWobble(const stackcore::AlignOut& A, const stackcore::Stac
         if (k > 0 && sf.scatter(k) > worst) { worst = sf.scatter(k); worstk = it->data(Qt::UserRole).toInt(); }
         if (soft && (softest < 0 || sharp.ratio[k] < sharp.ratio[softest])) softest = k;
     }
+    // the frame graph's numbers: the same as the rows', with each frame's place in the list as its shot number
+    {
+        QHash<QListWidgetItem*, int> shotOf;
+        int shot = 0;
+        for (int r = 0; r < frameList_->count(); ++r) {
+            QListWidgetItem* o = frameList_->item(r);
+            if (o->data(Qt::UserRole).toInt() >= 0 && !o->data(kDustRowRole).toBool()) shotOf[o] = ++shot;
+        }
+        framegraph::Run run;
+        run.label = graphRun_.label;   // (kept until another folder opens)
+        run.folder = QFileInfo(folder_).fileName();
+        run.when = graphRun_.when;
+        run.source = graphRun_.source;
+        run.file = graphRun_.file;
+        run.shiftLimit = sf.lim;
+        run.sharpLimit = haveSharp ? sharp.threshold : NAN;
+        run.warpLimit = haveRs ? warpThr : NAN;
+        int last = 0;
+        for (int k = 0; k < n; ++k) {
+            const int idx = items[k]->data(Qt::UserRole).toInt();
+            framegraph::Point p;
+            p.shot = shotOf.value(items[k], last + 1);   // (a row taken out of the list: after the one before it)
+            last = p.shot;
+            p.name = QFileInfo(frames_[idx]).fileName();
+            if (k > 0) {
+                p.shift = sf.scatter(k);
+                p.step = step[k];
+            }
+            if (haveSharp && sharp.ratio[k] > 0) p.sharp = sharp.ratio[k];
+            if (haveRs) p.warp = A.rs_px[k];
+            const QString t = frameTimes_.value(idx);
+            if (const QDateTime d = QDateTime::fromString(t.left(19), "yyyy:MM:dd HH:mm:ss"); !t.isEmpty() && d.isValid()) {
+                p.time = (double)d.toSecsSinceEpoch();
+                if (t.size() > 20 && t[19] == '.') p.time += QString("0" + t.mid(19)).toDouble();   // the sub-seconds, any length
+            }
+            p.flags = (unsigned char)((shifted[k] ? framegraph::Shifted : 0) | (haveSharp && sharp.ratio[k] > 0 && sharp.soft[k] ? framegraph::Soft : 0) |
+                                      (haveRs && A.rs_px[k] > warpThr ? framegraph::Warped : 0));
+            p.ticked = items[k]->checkState() == Qt::Checked && frameList_->row(items[k]) >= 0;
+            run.pts << p;
+        }
+        graphRun_ = run;
+        graphItems_ = items;
+        graphAct_->setEnabled(true);
+        if (graphBtn_) graphBtn_->show();
+        if (graph_) graph_->setLive(graphRun_);
+    }
     wobble_ = QString("wobble: median step %1 px a frame, furthest from it %2 px (%3), %4 flagged")
                   .arg(med, 0, 'f', 2).arg(worst, 0, 'f', 2).arg(worstk >= 0 ? QFileInfo(frames_[worstk]).fileName() : "-").arg(nWobble);
     if (haveSharp) {
@@ -3616,6 +3696,99 @@ void MainWindow::dropShifted() { untick(shifted_, dropShifted_, statusBar(), "sh
 void MainWindow::dropSoft() { untick(soft_, dropSoft_, statusBar(), "soft"); }
 void MainWindow::dropWarped() { untick(warped_, dropWarped_, statusBar(), "warped"); }
 
+// ------------------------------------------------------------------------------------------------ the frame graph
+
+void MainWindow::frameGraph() {
+    if (graphRun_.empty()) { note("Check frames (F6) or a render measures the frames first.", 4000); return; }
+    if (!graph_) {
+        graph_ = new framegraph::Window({kShiftedColor, kSoftColor, kWarpedColor}, this);
+        graph_->setAttribute(Qt::WA_DeleteOnClose, false);
+        // a row still in the list, or nullptr (one taken out, whose dot stays on the graph)
+        auto rowOf = [this](int k) -> QListWidgetItem* {
+            if (k < 0 || k >= graphItems_.size()) return nullptr;
+            QListWidgetItem* it = graphItems_[k];
+            return frameList_->row(it) >= 0 ? it : nullptr;
+        };
+        connect(graph_, &framegraph::Window::showFrame, this, [this, rowOf](int k) {
+            QListWidgetItem* it = rowOf(k);
+            if (!it) { note("That frame was taken out of the list (Ctrl+Z in the list puts it back).", 4000); return; }
+            frameList_->setCurrentItem(it);
+            frameList_->scrollToItem(it);
+        });
+        connect(graph_, &framegraph::Window::setTicks, this, [this, rowOf](QList<int> ks, bool tick) {
+            if (worker_.running()) { note(busyWhat() + "; the list can be changed when it has finished.", 4000); return; }
+            QStringList names;
+            int gone = 0;
+            for (int k : ks) {
+                QListWidgetItem* it = rowOf(k);
+                if (!it) { ++gone; continue; }
+                if ((it->checkState() == Qt::Checked) == tick) continue;
+                it->setCheckState(tick ? Qt::Checked : Qt::Unchecked);
+                names << QFileInfo(frames_[it->data(Qt::UserRole).toInt()]).fileName();
+            }
+            if (names.isEmpty()) {
+                if (gone) note("Those frames were taken out of the list (Ctrl+Z in the list puts them back).", 4000);
+                return;
+            }
+            const QString what = names.size() == 1 ? names[0] : QString("%1 frames").arg(names.size());
+            note(tick ? QString("%1 ticked again.").arg(what)
+                      : QString("%1 unticked; press Render to stack without %2 (Ctrl+Z in the list ticks %2 again).").arg(what, names.size() == 1 ? "it" : "them"),
+                 6000);
+        });
+        connect(graph_, &framegraph::Window::liveRenamed, this, [this](const QString& label) {
+            graphRun_.label = label;
+            graphRun_.file = graph_->live().file;   // (naming an unkept run keeps it)
+            if (graphFile_.isEmpty() && !graphRun_.file.isEmpty()) {
+                graphFile_ = graphRun_.file;
+                graphSavedN_ = graphRun_.pts.size();
+            }
+        });
+        graph_->setLive(graphRun_);
+        syncGraphTicks();
+    }
+    graph_->show();
+    graph_->raise();
+    graph_->activateWindow();
+}
+
+void MainWindow::newGraphRun(const QString& source) {
+    if (graphRun_.empty()) return;
+    graphRun_.source = source;
+    graphRun_.when = QDateTime::currentDateTime().toString(Qt::ISODate);
+    // one file per opened folder: the first check or render of it, then any later one that measured as many frames
+    // or more (all ticked again). A check after drops measures fewer: it is shown, and the stack as shot stays kept.
+    if (graphFile_.isEmpty() || graphRun_.pts.size() >= graphSavedN_) {
+        graphRun_.file = graphFile_;
+        if (framegraph::saveRun(graphRun_)) {
+            graphFile_ = graphRun_.file;
+            graphSavedN_ = graphRun_.pts.size();
+        } else {
+            graphRun_.file.clear();
+            DiagLog::write("frame graph: the measurements could not be written to the frame-checks folder");
+        }
+    } else
+        graphRun_.file.clear();
+    if (graph_) graph_->setLive(graphRun_);
+}
+
+void MainWindow::syncGraphTicks() {
+    if (!graph_ || graphItems_.isEmpty()) return;
+    QVector<char> t(graphItems_.size());
+    for (int k = 0; k < graphItems_.size(); ++k)
+        t[k] = frameList_->row(graphItems_[k]) >= 0 && graphItems_[k]->checkState() == Qt::Checked;
+    graph_->setTicked(t);
+}
+
+void MainWindow::clearGraph() {
+    graphRun_ = framegraph::Run();
+    graphItems_.clear();
+    graphFile_.clear();
+    graphSavedN_ = 0;
+    if (graphAct_) graphAct_->setEnabled(false);
+    if (graphBtn_) graphBtn_->hide();
+    if (graph_) graph_->clearLive();
+}
+
 // Check frames is filled while a ticked frame has no measurement from a check or a render, and outlined once all have
 void MainWindow::updateCheckLook() {
     if (!checkBtn_) return;
@@ -3632,6 +3805,7 @@ void MainWindow::updateCheckLook() {
 }
 
 void MainWindow::syncAllFramesBox() {
+    syncGraphTicks();
     updateCheckLook();
     if (!allFrames_) return;
     int ticked = 0, total = 0;
@@ -3775,6 +3949,7 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
         check_ = data;
         checkItems_ = checkRun_;
         labelWobble(data->align, nullptr, &checkItems_);
+        newGraphRun("check");
         QStringList flags;
         if (!shifted_.isEmpty()) flags << QString("%1 shifted").arg(shifted_.size());
         if (!soft_.isEmpty()) flags << QString("%1 soft").arg(soft_.size());
@@ -3825,6 +4000,7 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     if (jobItems_.size() >= 2 && (int)data->align.T.size() == jobItems_.size()) {
         check_.reset();
         labelWobble(data->align, &data->result);
+        newGraphRun("render");
     }
     if (data->rc != 0) restoreViewAfterJob();   // cancelled or failed: no output takes the last live view's place
     if (data->rc == 3) { setStage("Cancelled."); if (batchRunning_) batchFinish(true); return; }

@@ -4,6 +4,7 @@ qt_add_executable(xlamina WIN32
     mainwindow.cpp mainwindow.h
     imageview.cpp imageview.h
     compare.cpp compare.h
+    framegraph.cpp framegraph.h
     depthview.cpp depthview.h
     crashdump.cpp crashdump.h
     diaglog.cpp diaglog.h
