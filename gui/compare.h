@@ -15,6 +15,8 @@
 #include <QMainWindow>
 #include <QPushButton>
 #include <QSet>
+#include <atomic>
+#include <thread>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -85,11 +87,13 @@ public:
     void compositeDone(std::shared_ptr<JobResultData> data);        // its end: data->result holds the outputs
     void compositeFailedToStart(const QString& why);                // the main window could not start it
     void testComposite(const QStringList& names);                   // developer aid: these entries ticked, the button pressed
-    // the methods offered for a composite: B, C and CBn always, the others with the developer controls; and a
+    // the methods offered for a composite: B, C and CBn always, an extra output once it is on offer; and a
     // method's description, for its tick box
-    void setMoreMethods(bool on);
+    void setOfferedMethods(const QStringList& names);
+    QString testMethods() const { QStringList l; for (int i = 0; i < methodBox_.size(); ++i) if (methodAct_[i]->isVisible()) l << methodBox_[i]->text(); return l.join(' ') + " | ticked " + compositeMethods().join(' '); }   // developer aid
     void setMethodHelp(const QString& name, const QString& help);
     void refineFailedToStart(const QString& why);                   // the main window could not start it
+    bool stitching() const { return stitching_; }                   // a panorama is being made
     bool refining() const { return refining_; }
     // developer aids (unattended tests): a region by its outline in image pixels, the Refine button, a region's
     // tick, and Save result without the dialog
@@ -125,6 +129,9 @@ public:
     // would deliver it), and the list's columns as they stand: headings on show, and each row's pane mark and size
     QString testMoveRows(const QStringList& names, const QString& before);
     QString testDragInList(const QStringList& names, const QString& over, bool lowerHalf);
+    // ... a panorama of the named images, made at once (not on its thread) and written to that file: what was found
+    QString testPanorama(const QStringList& names, const QString& file);
+    QString testPanoramaButton(bool cancel = false);   // (cancel: pressed again half a second later)
     QString testDropOnPane(const QString& name, int pane);
     QString testArrow(int key);
     QString testColumns() const;
@@ -239,6 +246,7 @@ private:
     QAction* clearEarlierAct_ = nullptr;
     bool sorting_ = false;
     int indexOf(const QString& name) const;
+    QString fileOf(const Entry& e) const;     // the file that holds this entry's image: empty when a later render took its name
     // the width an image stands for, in mm; 0 = not known. From its file name ("..._1.46mm", as Save as writes it),
     // what it was made from (a composite), or its size being the render's outputs' (the Field of view of the main window)
     double fovOf(const Entry& e) const;
@@ -382,11 +390,19 @@ private:
     bool refining_ = false;
     bool compositing_ = false, fillingList_ = false;
     QPushButton* compositeBtn_ = nullptr;
+    // a panorama of the ticked images (tiles that overlap each other), made on a thread of its own; written beside
+    // the first tile and added to the list
+    QPushButton* panoBtn_ = nullptr;
+    bool stitching_ = false, panoWriting_ = false;   // (the file being written: too late to cancel)
+    std::thread panoThread_;
+    void makePanorama();
+    std::atomic<bool> panoCancel_{false};       // the button again while it runs, or the window going
+    void panoramaDone(bool ok, const QString& file, const QString& said, int tiles, bool falloff);
     static constexpr int kFirstMethods = 3;     // B, C, CBn: on offer to everyone, and ticked to begin with
     QToolButton* methodsBtn_ = nullptr;         // "Methods: B, C, CBn": its menu holds a tick box per method
     QList<QCheckBox*> methodBox_;
     QList<QAction*> methodAct_;
-    bool moreMethods_ = false;
+    QStringList offered_;
     QStringList compositeMethods() const;       // the ticked methods on offer
     QString compositeTemp_;                     // the running composite's folder of copies
     void makeComposite();

@@ -24,8 +24,9 @@ field of view and step size are known.
 | **H** | Brightness from CBn, colour from B. | C's detail with B's colour. |
 
 Smoothing (C) sets how much of C's weak detail is taken from B: 0 is the raw selection, 3 is
-Cn. Three more outputs sit under Tools > Developer outputs: A (focus-weighted average), B0 (B's
-raw depth, unsmoothed) and CB (CBn without the noise rule).
+Cn. B, C and CBn are on offer from the start; the others are ticked under Preferences > General >
+Extra outputs (with View > Developer controls on), and with them A (focus-weighted average), B0
+(B's raw depth, unsmoothed) and CB (CBn without the noise rule).
 
 With View > Developer controls on, the depth map is a tab beside the outputs and an entry in the
 compare window: the frame each pixel of B comes from, drawn in a palette (Grey, Viridis, Inferno,

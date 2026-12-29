@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "stackcore/sources.h"
 #include "stackcore/dust.h"
 #include "stackcore/align.h"
 #include "stackcore/compose.h"
@@ -495,7 +496,8 @@ struct AlignOut {
     int memo_frames = 0, memo_pairs = 0;   // the frames and pairs taken from AlignOptions::memo
 };
 int run_align(AlignOptions& ao, AlignOut& A);
-void write_report(const AlignOptions& ao, const AlignOut& A, const std::filesystem::path& od);
+// `made_from`: what made_from_json says of the folder's files (empty = nothing: the command line, which writes where it is told)
+void write_report(const AlignOptions& ao, const AlignOut& A, const std::filesystem::path& od, const std::string& made_from = {});
 std::string report_json(const AlignOptions& ao, const AlignOut& A);
 
 // ---- a job: folder in, report + outputs out
@@ -504,6 +506,8 @@ struct JobOptions {
     AlignOptions align;
     StackOptions stack;
     std::string out;                  // empty = <dir>_stacker
+    bool place = false;               // `out` was chosen by output_place: the report lists what its files were made from,
+    std::vector<FileSource> before;   // added to this (OutputPlace::before)
     std::shared_ptr<const DustFix> dust;   // the dust map's correction for the whole job (a map of another size than the frames is left out, and said)
     FrameCache* cache = nullptr;      // a caller-owned frame cache that outlives the job (the GUI keeps the stack resident
                                       // across runs); null = one for this job when stack.cache_frames is set

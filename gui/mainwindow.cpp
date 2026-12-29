@@ -61,25 +61,24 @@
 using namespace stackcore;
 
 static const double kDeg = 180.0 / 3.14159265358979323846;
-static const char* kOutputs[] = {"B", "C", "Cn", "A", "B0", "CB", "CBn", "Cx", "Cd", "Cg", "Cg2", "H"};
-static const int kNumOutputs = 12;
+// The first kStdOutputs are always in the Render panel and ticked to begin with. The others are extra outputs: each is
+// offered in the panel (and among the composite's methods) once it is ticked in Preferences > General.
+static const char* kOutputs[] = {"B", "C", "CBn", "Cn", "Cx", "Cd", "Cg", "Cg2", "H", "A", "B0", "CB"};
+static const int kNumOutputs = 12, kStdOutputs = 3;
 static const char* kOutputHelp[] = {
     "B: depth map. Each pixel from the frame where it is sharpest, with a short fade between neighbouring frames. Cleanest tones.",
     "C: Laplacian pyramid. Per-detail selection across all frames. Most detail; see Smoothing for its noise.",
+    "CBn: pyramid detail only where it is above the noise and agrees with the depth map, B elsewhere.",
     "Cn: noise-aware pyramid. C where the detail is above the noise, B elsewhere.",
-    "A: focus-weighted average of all frames. Smooth, soft.",
-    "B0: raw per-pixel argmax of the focus measure (unregularised B).",
-    "CB: pyramid, falling back to B where C's choice disagrees with the depth map (no noise rule: flat areas keep C's grain).",
-    "CBn: CB plus the noise rule: pyramid detail only where it is above the noise, B elsewhere.",
     "Cx: CBn with the finer level's support in place of the dominance test: where C's choice disagrees with the depth map it\n"
     "stays only if the level below chose the same frame. Against the glow of defocused highlights.",
     "Cd: pyramid locked to B's depth at the fine levels (against glints from other depths).",
     "Cg: pyramid with coarse levels from B (against glare from defocused highlights).",
     "Cg2: Cg with one more coarse level from B.",
-    "H: luma from CBn, chroma from B."};
-// A, B0 and CB are not in the Outputs list: Tools > Developer outputs (developer mode) ticks them
-// (CB since 0.6.23: CBn is the better of the two)
-static bool isMenuOutput(int i) { return i == 3 || i == 4 || i == 5; }
+    "H: luma from CBn, chroma from B.",
+    "A: focus-weighted average of all frames. Smooth, soft.",
+    "B0: raw per-pixel argmax of the focus measure (unregularised B).",
+    "CB: CBn without the noise rule: flat areas keep C's grain."};
 static const int kMaxRecent = 8;
 // the colours of the list's flags and of the toolbar's Drop buttons: shifted, soft, warped
 static const QColor kShiftedColor(230, 80, 80), kSoftColor(235, 160, 40), kWarpedColor(170, 130, 255);
@@ -425,7 +424,7 @@ void MainWindow::buildMenus() {
     view->addSeparator();
     devAct_ = view->addAction("&Developer controls");
     devAct_->setCheckable(true);
-    devAct_->setStatusTip("Show the Advanced depth / composition group, the C and B radii, the outputs beyond B and C, and the depth map as a tab.");
+    devAct_->setStatusTip("Show the Advanced depth / composition group, the C and B radii, the extra outputs, and the depth map as a tab.");
     connect(devAct_, &QAction::toggled, this, &MainWindow::setDeveloper);
     // the panels (filled in buildUi, after the docks exist)
     view->addSeparator()->setObjectName("panels");
@@ -447,11 +446,6 @@ void MainWindow::buildMenus() {
     tools->addAction("Copy report.&json", this, [this] {
         if (result_) { QApplication::clipboard()->setText(result_->reportJson); note("report.json copied.", 3000); }
     });
-    tools->addSeparator();
-    // the outputs that left the Outputs list (A, B0) stay reachable here in developer mode;
-    // the actions mirror hidden check boxes, filled in with the Outputs group below
-    devOutMenu_ = tools->addMenu("Developer &outputs");
-    devOutMenu_->setStatusTip("A (focus-weighted average) and B0 (raw argmax): developer outputs, rendered when ticked.");
 
     QMenu* help = menuBar()->addMenu("&Help");
     QAction* man = help->addAction("&Manual", QKeySequence::HelpContents, this, [this] { openManual(); });
@@ -822,26 +816,14 @@ void MainWindow::buildUi() {
     QVBoxLayout* pl = new QVBoxLayout(pw);
 
     QGroupBox* og = new QGroupBox("Outputs");
-    QGridLayout* ol = new QGridLayout(og);
-    int pos = 0;
+    outputGrid_ = new QGridLayout(og);
     for (int i = 0; i < kNumOutputs; ++i) {
         QCheckBox* cb = new QCheckBox(kOutputs[i], og);
         cb->setToolTip(kOutputHelp[i]);
-        cb->setChecked(i < 2);   // B and C; the rest are developer outputs (View > Developer controls)
+        cb->setChecked(i < kStdOutputs);
         outputs_[kOutputs[i]] = cb;
-        if (isMenuOutput(i)) {   // A and B0: off the list, ticked from Tools > Developer outputs instead (the box stays the state)
-            cb->hide();
-            QAction* act = devOutMenu_->addAction(kOutputs[i]);
-            act->setCheckable(true);
-            act->setChecked(cb->isChecked());
-            act->setStatusTip(kOutputHelp[i]);
-            connect(act, &QAction::toggled, cb, &QCheckBox::setChecked);
-            connect(cb, &QCheckBox::toggled, act, &QAction::setChecked);
-            continue;
-        }
-        ol->addWidget(cb, pos / 4, pos % 4);
-        ++pos;
     }
+    showOutputBoxes();
     pl->addWidget(og);
 
     QGroupBox* sg = new QGroupBox("Settings");
@@ -966,7 +948,7 @@ void MainWindow::buildUi() {
     });
     outDir_ = new QLineEdit;
     outDir_->setPlaceholderText("<folder>_stacker");
-    outDir_->setToolTip("Where the TIFFs and report.json are written after a render.");
+    outDir_->setToolTip("Where the TIFFs and report.json are written after a render.\nWhen it holds another stack's files, this stack gets its own folder inside it.");
     {   // the field with a browse button: the folder can be typed or chosen
         QWidget* row = new QWidget;
         QHBoxLayout* rl = new QHBoxLayout(row);
@@ -1244,7 +1226,15 @@ void MainWindow::loadSettings() {
     auto combo = [](QComboBox* c, int v, int def) { c->setCurrentIndex(v >= 0 && v < c->count() ? v : def); };
     s.beginGroup("render");
     for (const char* n : kOutputs) outputs_[n]->setChecked(s.value(QString("out_%1").arg(n), outputs_[n]->isChecked()).toBool());
-    if (!s.contains("cbToMenu")) { outputs_["CB"]->setChecked(false); s.setValue("cbToMenu", true); }   // 0.6.23: CB left the list, once
+    if (s.contains("extraOutputs")) {
+        extraOutputs_ = s.value("extraOutputs").toString().split(',', Qt::SkipEmptyParts);
+    } else {   // the first start with B, C and CBn as the standard outputs: what an older version had ticked is not kept
+        extraOutputs_.clear();
+        for (int i = 0; i < kNumOutputs; ++i) outputs_[kOutputs[i]]->setChecked(i < kStdOutputs);
+        for (const char* n : kOutputs) s.setValue(QString("out_%1").arg(n), outputs_[n]->isChecked());
+        s.setValue("extraOutputs", QString());
+    }
+    showOutputBoxes();
     combo(scale_, s.value("scale", 0).toInt(), 0);
     combo(ref_, s.value("ref", 0).toInt(), 0);
     lockScale_->setChecked(s.value("lockScale", false).toBool());
@@ -1258,8 +1248,7 @@ void MainWindow::loadSettings() {
     bradius_->setValue(s.value("bradius", 0.0).toDouble());
     // the field of view is kept per folder (fovByFolder); this is the value last set, offered to a folder that has none
     lastFov_ = s.value("fov", 0.0).toDouble();
-    existingMode_ = s.value("existing", "ask").toString();
-    if (existingMode_ != "replace" && existingMode_ != "keep") existingMode_ = "ask";
+    existingMode_ = s.value("existing").toString() == "keep" ? "keep" : "replace";   // (up to 1.6.0 also "ask")
     updateFovLast();
     dustPath_ = s.value("dustMap").toString();   // read at the first render (a second or two), not at every start
     if (!dustPath_.isEmpty() && !QFileInfo::exists(dustPath_)) dustPath_.clear();
@@ -1294,6 +1283,7 @@ void MainWindow::saveSettings() {
     s.setValue("recent", recent_);
     s.beginGroup("render");
     for (const char* n : kOutputs) s.setValue(QString("out_%1").arg(n), outputs_[n]->isChecked());
+    s.setValue("extraOutputs", extraOutputs_.join(','));
     s.setValue("scale", scale_->currentIndex());
     s.setValue("ref", ref_->currentIndex());
     s.setValue("lockScale", lockScale_->isChecked());
@@ -1325,7 +1315,11 @@ void MainWindow::saveSettings() {
 
 void MainWindow::resetSettings() {
     if (QMessageBox::question(this, "xLamina", "Put every render, advanced and performance setting back to its default?") != QMessageBox::Yes) return;
-    for (int i = 0; i < kNumOutputs; ++i) outputs_[kOutputs[i]]->setChecked(i < 2);
+    extraOutputs_.clear();
+    for (int i = 0; i < kNumOutputs; ++i) outputs_[kOutputs[i]]->setChecked(i < kStdOutputs);
+    showOutputBoxes();
+    existingMode_ = "replace";
+    if (existingBox_) existingBox_->setCurrentIndex(0);
     scale_->setCurrentIndex(0);
     ref_->setCurrentIndex(0);
     lockScale_->setChecked(false);
@@ -1357,7 +1351,7 @@ void MainWindow::updateRecent() {
     }
 }
 
-// Developer controls: the Advanced depth / composition group, the C and B radii and the outputs beyond B and C are
+// Developer controls: the Advanced depth / composition group, the C and B radii and the extra outputs are
 // hidden by default (0.6.8). Hidden outputs are not rendered even when ticked; the values of hidden controls still
 // apply (an Advanced group left ticked keeps its values), so toggling the menu changes nothing about a render.
 void MainWindow::setDeveloper(bool on) {
@@ -1365,15 +1359,50 @@ void MainWindow::setDeveloper(bool on) {
     if (devAct_ && devAct_->isChecked() != on) { devAct_->blockSignals(true); devAct_->setChecked(on); devAct_->blockSignals(false); }
     if (advanced_) advanced_->setVisible(on);
     if (mainForm_) { mainForm_->setRowVisible(cradius_, on); mainForm_->setRowVisible(bradius_, on); }
-    for (int i = 2; i < kNumOutputs; ++i) if (!isMenuOutput(i)) outputs_[kOutputs[i]]->setVisible(on);   // A, B0 stay hidden boxes
-    if (devOutMenu_) devOutMenu_->menuAction()->setVisible(on);
-    if (twoUp_) twoUp_->setMoreMethods(on);
+    showOutputBoxes();
     if (tabs_ && result_) {   // the depth tab comes and goes with the controls
         const bool onDepth = current_ == "depth";
         rebuildTabs();
         if (onDepth && !on) showOutput(tabs_->currentIndex());
     }
     if (twoUp_ && !on) twoUp_->setDepth(nullptr, depthStyle_);
+}
+
+bool MainWindow::outputOffered(int i) const {
+    return i < kStdOutputs || (developer_ && extraOutputs_.contains(kOutputs[i]));
+}
+
+// An extra output ticked or unticked in Preferences. Ticked, it is offered and rendered from the next render on;
+// its box in the Render panel can leave it out of a render without a way back through Preferences.
+void MainWindow::setExtraOutput(const QString& name, bool on) {
+    if (extraOutputs_.contains(name) == on) return;
+    if (on) extraOutputs_ << name;
+    else extraOutputs_.removeAll(name);
+    outputs_[name]->setChecked(on);
+    showOutputBoxes();
+}
+
+// The Render panel's boxes, the composite's methods and Preferences' ticks, after the outputs on offer changed. The
+// boxes on offer are laid out again, four in a row, so that none stands behind a gap.
+void MainWindow::showOutputBoxes() {
+    if (!outputGrid_) return;
+    int pos = 0;
+    QStringList offered;
+    for (int i = 0; i < kNumOutputs; ++i) {
+        QCheckBox* cb = outputs_[kOutputs[i]];
+        outputGrid_->removeWidget(cb);
+        const bool on = outputOffered(i);
+        if (on) { outputGrid_->addWidget(cb, pos / 4, pos % 4); ++pos; offered << kOutputs[i]; }
+        cb->setVisible(on);
+    }
+    if (twoUp_) twoUp_->setOfferedMethods(offered);
+    if (extraBox_) {
+        extraBox_->setEnabled(developer_);
+        for (QCheckBox* b : extraBox_->findChildren<QCheckBox*>()) {
+            QSignalBlocker block(b);
+            b->setChecked(extraOutputs_.contains(b->text()));
+        }
+    }
 }
 
 bool MainWindow::hasDepth() const {
@@ -1504,7 +1533,7 @@ void MainWindow::probeHover(double fx, double fy) {
 std::vector<std::string> MainWindow::selectedOutputs() const {
     std::vector<std::string> out;
     for (int i = 0; i < kNumOutputs; ++i)
-        if (outputs_[kOutputs[i]]->isChecked() && (developer_ || i < 2)) out.push_back(kOutputs[i]);
+        if (outputs_[kOutputs[i]]->isChecked() && outputOffered(i)) out.push_back(kOutputs[i]);
     return out;
 }
 
@@ -1607,49 +1636,21 @@ void MainWindow::syncDustRow() {
     listNow_ = listState();   // not a change of the user's: nothing for Undo
 }
 
-// The engine writes each output under its own name (B.tif, C.tif) into the output folder, so a render replaces the
-// files of the render before it: a half-resolution try replaced a finished full one that way. Asked before the render
-// starts, with the choice to keep the earlier files (the engine renames each with its own time just before it writes
-// the new one, so a render that is cancelled or fails changes nothing). The answer can be made the rule.
-bool MainWindow::confirmExisting(stackcore::JobOptions& jo) {
-    const QString dir = outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text();
-    QStringList there;
-    QDateTime newest;
-    for (const auto& o : jo.stack.outputs) {
-        const QFileInfo f(QDir(dir).filePath(QString::fromStdString(o) + ".tif"));
-        if (!f.exists()) continue;
-        there << f.fileName();
-        if (!newest.isValid() || f.lastModified() > newest) newest = f.lastModified();
-    }
-    if (there.isEmpty()) return true;
-    QString mode = existingMode_;
-    if (mode == "ask" && batchRunning_) mode = "keep";   // no question in a batch, and nothing is lost
-    if (mode == "ask") {
-        const QString names = there.size() > 3 ? there.mid(0, 3).join(", ") + QString(" and %1 more").arg(there.size() - 3)
-                                               : there.size() == 2 ? there.join(" and ") : there.join(", ");
-        QMessageBox box(QMessageBox::Question, "xLamina",
-                        QString("The output folder already holds %1 from an earlier render (%2).\n\nThis render writes %3 when it is done.")
-                            .arg(names, newest.toString("d MMM yyyy, HH:mm"), there.size() == 1 ? "a file of the same name" : "files of the same names"),
-                        QMessageBox::Cancel, this);
-        box.setInformativeText(QDir::toNativeSeparators(dir));
-        QPushButton* keep = box.addButton("Keep the earlier ones", QMessageBox::AcceptRole);
-        QPushButton* replace = box.addButton("Replace them", QMessageBox::DestructiveRole);
-        keep->setToolTip("Each earlier file is renamed with its own time (B_2026-11-28_09-45-12.tif) before the new one is written.");
-        QCheckBox* always = new QCheckBox("Do the same from now on, without asking (File > Preferences > General changes it back)");
-        box.setCheckBox(always);
-        box.setDefaultButton(keep);
-        box.exec();
-        if (box.clickedButton() == keep) mode = "keep";
-        else if (box.clickedButton() == replace) mode = "replace";
-        else return false;
-        if (always->isChecked()) {
-            existingMode_ = mode;
-            appSettings().setValue("render/existing", mode);
-            if (existingBox_) { QSignalBlocker b(existingBox_); existingBox_->setCurrentIndex(std::max(0, existingBox_->findData(mode))); }
-        }
-    }
-    jo.stack.keep_existing = mode == "keep";
-    return true;
+// The engine writes each output under its own name (B.tif, C.tif) into the output folder. Files made from the same
+// photos are replaced, as settings are tried; those of another stack are not (a day's folder holds many stacks, with
+// one output folder): that render goes into a folder of its own inside, and the next render of its photos finds it.
+QString MainWindow::placeOutputs(stackcore::JobOptions& jo, const QString& base, bool sweep) {
+    const stackcore::OutputPlace p = stackcore::output_place(std::filesystem::path(base.toStdWString()), jo.align.paths, sweep);
+    const QString dir = QString::fromStdWString(p.dir.wstring());
+    jo.out = dir.toStdString();
+    jo.place = true;
+    jo.before = p.before;
+    jo.stack.keep_existing = existingMode_ == "keep";
+    const QString name = QFileInfo(dir).fileName();
+    DiagLog::write(QString("output folder: %1").arg(p.same ? "holds this stack's files" : p.aside ? "holds another stack's files, a new folder inside" : "no files yet"));
+    if (!p.aside) return {};
+    return p.same ? QString("This stack's outputs are in the folder %1.").arg(name)
+                  : QString("The output folder holds another stack's files: this one goes into the folder %1 inside it.").arg(name);
 }
 
 // ----------------------------------------------------------------------------- the field of view, per folder
@@ -2392,7 +2393,7 @@ void MainWindow::twoUp() {
         twoUp_->setGpuIdle([this] { return !worker_.running() && !(bench_ && bench_->running()); });
         twoUp_->setUnits(view_->measureUnit(), view_->barUnit());
         for (int i = 0; i < kNumOutputs; ++i) twoUp_->setMethodHelp(kOutputs[i], kOutputHelp[i]);
-        twoUp_->setMoreMethods(developer_);
+        showOutputBoxes();   // the methods on offer
     }
     feedCompare();
     twoUp_->show();
@@ -2454,7 +2455,9 @@ void MainWindow::runSweep() {
     if (dlg.exec() != QDialog::Accepted) return;
     std::vector<SweepVariant> vars = dlg.variants();
     if (vars.empty()) return;
-    startSweep(jo, vars, dlg.outDir());
+    const QString placed = placeOutputs(jo, dlg.outDir(), true);
+    startSweep(jo, vars, QString::fromStdString(jo.out));
+    if (!placed.isEmpty()) note(placed, 15000);
 }
 
 // Developer aid (xLamina FOLDER --sweep-test, after the render when --render or --render-in is given too): a sweep of
@@ -2473,7 +2476,8 @@ void MainWindow::testSweep(bool afterRender) {
         vars[0].name = "base";
         vars[1].name = "c-radius-2";
         vars[1].options = {{"--c-radius", "2"}};
-        startSweep(jo, vars, (outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text()) + "_sweep");
+        placeOutputs(jo, (outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text()) + "_sweep", true);
+        startSweep(jo, vars, QString::fromStdString(jo.out));
         auto say = [this](const QString& when) {
             DiagLog::write(QString("sweep test, %1: the pane holds %2, %3 x %4; status \"%5\"").arg(when, view_->liveWindowShown() ? "a live view" : "an image")
                                .arg(view_->image().width()).arg(view_->image().height()).arg(statusBar()->currentMessage()));
@@ -2663,6 +2667,20 @@ void MainWindow::testCheck(const QString& file) {
             for (QLabel* l : findChildren<QLabel*>())
                 if (l->text().remove('&').startsWith(f.value(1))) log(QString("label \"%1\": %2").arg(l->text(), l->toolTip().section('\n', 0, 0)));
         }
+        // the outputs on offer: extra,NAME,1 ticks one in Preferences, box,NAME,0 a box of the Render panel, dev,0 the
+        // developer controls; outs logs what is on offer and what a render would make; prefs,NAME a picture of Preferences
+        else if (c == "extra") { preferences(); for (QCheckBox* b : extraBox_->findChildren<QCheckBox*>()) if (b->text() == f.value(1)) b->setChecked(f.value(2).toInt() != 0); log(f.join(',')); }
+        else if (c == "box") { outputs_[f.value(1)]->setChecked(f.value(2).toInt() != 0); log(f.join(',')); }
+        else if (c == "dev") { devAct_->setChecked(f.value(1).toInt() != 0); log(f.join(',')); }
+        else if (c == "resetall") { resetSettings(); log(c); }
+        else if (c == "outs") {
+            QStringList shown, made;
+            for (int i = 0; i < kNumOutputs; ++i) if (!outputs_[kOutputs[i]]->isHidden()) shown << kOutputs[i];
+            for (const std::string& n : selectedOutputs()) made << QString::fromStdString(n);
+            twoUp();
+            log(QString("outs: panel %1 | render makes %2 | composite %3").arg(shown.join(' '), made.join(' '), twoUp_->testMethods()));
+        }
+        else if (c == "prefs") { preferences(); QCoreApplication::processEvents(); prefsDlg_->grab().save(QFileInfo(file).absoluteDir().filePath(f.value(1) + ".png")); log(f.join(',')); }
         else if (c == "forget") { worker_.forgetAlignment(); log("the alignment's measurements dropped"); }
         // the frame graph: graph,NAME opens it and saves its picture; graphhover,K,NAME the same with the mouse over
         // point K; graphcompare,I picks the I-th entry under Compare with and logs the table; graphdrop,K,... drops
@@ -2767,6 +2785,9 @@ void MainWindow::testRegions(const QString& spec, const QString& dir) {
                     log("key " + f[1] + ": " + twoUp_->testArrow(k));
                     continue;
                 }
+                // "pano,OUT.tif,NAME,NAME[,NAME...]": those images joined into a panorama written to OUT.tif
+                if (f[0] == "panogo") { log("panorama button: " + twoUp_->testPanoramaButton(f.value(1) == "cancel")); continue; }   // Make panorama pressed, with the ticks as they are
+                if (f.size() >= 4 && f[0] == "pano") { log("panorama: " + twoUp_->testPanorama(f.mid(2), f[1])); continue; }
                 if (f.size() == 1 && f[0] == "geo") {   // the geometry report, short and with its details; a picture of the main window with each
                     log("geometry, short:\n" + geoBrief_);
                     for (QWidget* w = geometry_; w; w = w->parentWidget()) if (auto* dock = qobject_cast<QDockWidget*>(w)) { dock->raise(); break; }
@@ -3061,7 +3082,7 @@ void MainWindow::render() {
                                                   .arg(builtItems_.size()).arg(stackcore::kMaxFrames));
         return;
     }
-    if (!confirmExisting(jo)) return;
+    const QString placed = placeOutputs(jo, outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text());
     jobItems_ = builtItems_;   // the render starts: its rows and its file tag
     jobTag_ = builtTag_;
     if (!jo.stack.cache_frames) worker_.releaseCache();
@@ -3077,6 +3098,7 @@ void MainWindow::render() {
     saveSettings();
     logRunStart("render", jo);
     setBusy(true);
+    if (!placed.isEmpty()) note(placed, 15000);
     stageText_ = "starting";
     elapsed_.start();
     tick_.start();
@@ -4039,7 +4061,10 @@ void MainWindow::onFinished(std::shared_ptr<JobResultData> data) {
     const QString gaveUpNote = gaveUp.isEmpty() ? QString() : QString(" GPU memory was short: rendered %1.").arg(gaveUp);
     if (unwritten) setStage(QString("Rendered in %1 s, but NOT written to the output folder. Use Save as.").arg(data->seconds, 0, 'f', 1) + gaveUpNote);
     else setStage(QString("Done in %1 s%4 (alignment %2 s, fusion %3 s).").arg(data->seconds, 0, 'f', 1).arg(data->align.seconds, 0, 'f', 1).arg(data->result.seconds, 0, 'f', 1)
-                      .arg(data->stack && data->stack->po.g.scale < 1.0 ? ", at half resolution" : "") + gaveUpNote);   // (Output stays on Half between sessions)
+                      .arg(data->stack && data->stack->po.g.scale < 1.0 ? ", at half resolution" : "")
+                  // written into the stack's own folder, not the panel's: placeOutputs
+                  + (QDir::cleanPath(QDir::fromNativeSeparators(data->outDir)).compare(QDir::cleanPath(QDir::fromNativeSeparators(outDir_->text())), Qt::CaseInsensitive) == 0 || outDir_->text().isEmpty()
+                         ? QString() : QString(" Files in %1.").arg(QFileInfo(data->outDir).fileName())) + gaveUpNote);   // (Output stays on Half between sessions)
     progress_->setValue(0);   // the bar empties when the work is done; its text says so
     setStatusGeometry(*data);
     depthStyle_.lo = 0;   // the range belongs to a stack: the new one starts on all of its frames
@@ -4312,7 +4337,8 @@ void MainWindow::saveCurrent() {
     QString selected = isCompare ? fPng : appSettings().value("save/format", fTif).toString();
     if (!filter.contains(selected)) selected = isCompare ? fPng : fTif;
     QString ext = selected == fJpg ? ".jpg" : selected == fPng ? ".png" : ".tif";
-    QString def = QDir(outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text()).filePath(base + ext);
+    // beside the render's own files (another stack may hold the panel's folder: placeOutputs)
+    QString def = QDir(result_ && !result_->outDir.isEmpty() ? result_->outDir : outDir_->text().isEmpty() ? folder_ + "_stacker" : outDir_->text()).filePath(base + ext);
     QString fn = QFileDialog::getSaveFileName(this, "Save " + current_, def, filter, &selected);
     if (fn.isEmpty()) return;
     if (!isCompare) appSettings().setValue("save/format", selected);
@@ -4605,19 +4631,19 @@ void MainWindow::preferences() {
     gf->addRow("Soft frame below", softCutoff_);
     gf->addRow("Rolling shutter", fixRs_);   // built with the Render column (its settings and file-name tags)
     gf->addRow("", fixBanding_);
-    // what a render does with B.tif, C.tif ... of an earlier render in its output folder (confirmExisting)
+    // what a render does with B.tif, C.tif ... of an earlier render in its output folder (placeOutputs)
     existingBox_ = new QComboBox;
-    existingBox_->addItem("Ask before each render", "ask");
-    existingBox_->addItem("Keep them, renamed with their time", "keep");
     existingBox_->addItem("Replace them", "replace");
+    existingBox_->addItem("Keep them, renamed with their time", "keep");
     existingBox_->setCurrentIndex(std::max(0, existingBox_->findData(existingMode_)));
-    existingBox_->setToolTip("A render writes B.tif, C.tif ... into the output folder. This is what happens to files of those names\n"
-                             "that an earlier render left there. Kept files are renamed like B_2026-11-28_09-45-12.tif.");
+    existingBox_->setToolTip("What happens to B.tif, C.tif ... when the same photos are rendered again.\n"
+                             "Kept files are renamed like B_2026-11-28_09-45-12.tif.\n"
+                             "Files of another stack are never replaced: that render gets its own folder inside the output folder.");
     connect(existingBox_, &QComboBox::currentIndexChanged, this, [this](int i) {
         existingMode_ = existingBox_->itemData(i).toString();
         appSettings().setValue("render/existing", existingMode_);
     });
-    gf->addRow("Earlier output files", existingBox_);
+    gf->addRow("Same stack rendered again", existingBox_);
     QCheckBox* upd = new QCheckBox("Check for updates when xLamina starts");
     upd->setChecked(autoUpdateAct_->isChecked());
     connect(upd, &QCheckBox::toggled, autoUpdateAct_, &QAction::setChecked);
@@ -4626,11 +4652,24 @@ void MainWindow::preferences() {
     QPushButton* chk = new QPushButton("Check now…");
     connect(chk, &QPushButton::clicked, this, &MainWindow::checkForUpdates);
     gf->addRow("", chk);
-    QCheckBox* dev = new QCheckBox("Developer controls: the Advanced group, the C and B radii, the outputs beyond B and C, the depth map");
+    QCheckBox* dev = new QCheckBox("Developer controls: the Advanced group, the C and B radii, the extra outputs, the depth map");
     dev->setChecked(devAct_->isChecked());
     connect(dev, &QCheckBox::toggled, devAct_, &QAction::setChecked);
     connect(devAct_, &QAction::toggled, dev, &QCheckBox::setChecked);
     gf->addRow("Developer", dev);
+    extraBox_ = new QWidget;
+    {
+        QGridLayout* eg = new QGridLayout(extraBox_);
+        eg->setContentsMargins(0, 0, 0, 0);
+        for (int i = kStdOutputs; i < kNumOutputs; ++i) {
+            QCheckBox* b = new QCheckBox(kOutputs[i]);
+            b->setToolTip(QString(kOutputHelp[i]) + (QStringList{"A", "B0", "CB"}.contains(kOutputs[i]) ? "\nChecked = in the Render panel. Unchecked = not offered, not rendered." : "\nChecked = in the Render panel and among the composite's methods. Unchecked = not offered, not rendered."));
+            connect(b, &QCheckBox::toggled, this, [this, b](bool on) { setExtraOutput(b->text(), on); });
+            eg->addWidget(b, (i - kStdOutputs) / 5, (i - kStdOutputs) % 5);
+        }
+    }
+    gf->addRow("Extra outputs", extraBox_);
+    showOutputBoxes();
     QPushButton* reset = new QPushButton("Reset all settings to the defaults");
     connect(reset, &QPushButton::clicked, this, &MainWindow::resetSettings);
     gf->addRow("", reset);
@@ -4793,6 +4832,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
         worker_.cancel();
         DiagLog::runEnd("closed by the user during the run");   // not a run that died: no notice at the next start
     }
+    if (twoUp_ && twoUp_->stitching() && QMessageBox::question(this, "xLamina", "A panorama is being made. Cancel it and quit?") != QMessageBox::Yes) { e->ignore(); return; }
     // the two-up viewer asks about unsaved retouch strokes; "No" there keeps xLamina open
     if (twoUp_ && twoUp_->isVisible() && !twoUp_->close()) { e->ignore(); return; }
     saveSettings();

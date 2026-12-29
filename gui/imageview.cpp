@@ -588,7 +588,7 @@ void ImageView::wheelEvent(QWheelEvent* e) {
     }
     double f = std::pow(1.0015, e->angleDelta().y());
     double z = zoom() * f;
-    if (z < 0.02 || z > 32) return;
+    if ((z < 0.02 && f < 1) || (z > 32 && f > 1)) return;   // (a wide panorama fits the window below 0.02: zooming in from there works)
     scale(f, f);
     fitted_ = false;
     emit zoomChanged(zoom());

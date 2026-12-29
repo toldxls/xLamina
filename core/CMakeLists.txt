@@ -13,6 +13,7 @@ add_library(stackcore STATIC
     src/compose.cu
     src/dust.cu
     src/align.cu
+    src/sources.cpp
     src/pipeline.cpp)
 target_include_directories(stackcore PUBLIC include)
 # static CUDA runtime: the executables need only the NVIDIA driver, no CUDA DLLs beside them

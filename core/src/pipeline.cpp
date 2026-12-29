@@ -3918,13 +3918,14 @@ std::string report_json(const AlignOptions& ao, const AlignOut& A) {
     return s;
 }
 
-void write_report(const AlignOptions& ao, const AlignOut& A, const fs::path& od) {
+void write_report(const AlignOptions& ao, const AlignOut& A, const fs::path& od, const std::string& made_from) {
     const int N = (int)A.paths.size();
     const int* rect = A.rect;
     if (!make_out_dir(od)) return;   // (logged and noted)
     FILE* f = fopen((od / "report.json").string().c_str(), "w");
     if (!f) { logf("cannot write %s\n", (od / "report.json").string().c_str()); return; }
     std::string js = report_json(ao, A);
+    if (!made_from.empty() && js.size() > 3 && js.compare(js.size() - 3, 3, "\n}\n") == 0) js.replace(js.size() - 3, 3, ",\n " + made_from + "\n}\n");
     fwrite(js.data(), 1, js.size(), f);
     fclose(f);
     FILE* lf = fopen((od / "list.txt").string().c_str(), "w");
@@ -3933,6 +3934,17 @@ void write_report(const AlignOptions& ao, const AlignOut& A, const fs::path& od)
         fclose(lf);
     }
     logf("  report.json + list.txt -> %s (rect %d,%d,%d,%d)\n", od.string().c_str(), rect[0], rect[1], rect[2], rect[3]);
+}
+
+// What the folder's files are made from once this job has written `files` into it (output_place reads it).
+static std::string made_from(const JobOptions& jo, const AlignOut& A, const fs::path& od, const std::vector<std::string>& files) {
+    if (!jo.place) return {};
+    return made_from_json(od.filename().string(), add_source(jo.before, files, source_frames(A.paths)));
+}
+// A new place may hold the report of files that are gone: it must not speak for the ones about to be written there.
+static void clear_report(const JobOptions& jo, const fs::path& od) {
+    std::error_code ec;
+    if (jo.place && jo.before.empty()) { fs::remove(od / "report.json", ec); fs::remove(od / "list.txt", ec); }
 }
 
 // The job's dust map, when it fits the frames: a map of another size (another camera, a crop) corrects nothing and
@@ -3982,8 +3994,13 @@ int run_job(JobOptions& jo, AlignOut& A, Hooks hooks) {
     so.out = so.write_outputs ? out : std::string();   // the benchmark computes everything but writes nothing
     // the report goes into the folder with the outputs it belongs to: written after the alignment, a render that was
     // cancelled or failed left its report beside an earlier render's TIFFs
+    if (so.write_outputs) clear_report(jo, out);
     if (int r = run_stack(so)) return r;
-    if (so.write_outputs) write_report(ao, A, out);
+    if (so.write_outputs) {
+        std::vector<std::string> files;
+        for (auto& o : so.outputs) files.push_back(o + ".tif");
+        write_report(ao, A, out, made_from(jo, A, out, files));
+    }
     logf("run: %zu frames aligned and stacked in %.2f s -> %s", A.paths.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count(), out.c_str());
     return 0;
@@ -4022,14 +4039,15 @@ int run_sweep_job(JobOptions& jo, const std::vector<SweepVariant>& variants, con
     struct Unlink { FrameCache*& a; FrameCache*& b; bool mine; ~Unlink() { if (mine) a = b = nullptr; } } unlink{ao.cache, so.po.opt.cache, own_cache != nullptr};
     auto t_all = std::chrono::steady_clock::now();
     if (!make_out_dir(out_dir)) return 1;
-    // the folder may hold an earlier sweep: its list goes, so a sweep that ends before its first variant is not
-    // taken for that one
-    { std::error_code ec; fs::remove(fs::path(out_dir) / "sweep.json", ec); }
     ao.max_frames = kMaxFrames;
     ao.dust = so.po.dust = use_dust(jo, ao);
     if (int r = run_align(ao, A)) return r;
     if (A.dust) so.po.dust = A.dust;
-    write_report(ao, A, out_dir);   // report.json + list.txt beside the variants: `stackcli sweep` can continue from them
+    clear_report(jo, out_dir);
+    write_report(ao, A, out_dir, made_from(jo, A, out_dir, {"sweep.json"}));   // report.json + list.txt beside the variants: `stackcli sweep` can continue from them
+    // the folder may hold an earlier sweep: its list goes, so a sweep that ends before its first variant is not
+    // taken for that one
+    { std::error_code ec; fs::remove(fs::path(out_dir) / "sweep.json", ec); }
     so.po.paths = A.paths;
     so.po.T = A.T;
     apply_row_fixes(so, A);

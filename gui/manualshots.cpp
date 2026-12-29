@@ -43,9 +43,6 @@ ManualShots::ManualShots(MainWindow& w, const QString& dir) : w_(w), dir_(dir) {
     // the field of view is kept per folder, and this folder is new to the run's settings: the value the run was
     // given (render/fov) is this folder's, so the grabs have their scale bar
     if (w_.fov_->value() <= 0 && w_.lastFov_ > 0) w_.fov_->setValue(w_.lastFov_);
-    // outputs of an earlier run in the folder are replaced without the question (nobody is there to answer it); the
-    // setting is back at its default before Preferences is pictured (the first step, after the render)
-    w_.existingMode_ = "replace";
 
     // while it renders: the split view, one grab per thing being built (the last of each stays)
     connect(&live_, &QTimer::timeout, this, [this] {
@@ -65,7 +62,7 @@ ManualShots::ManualShots(MainWindow& w, const QString& dir) : w_(w), dir_(dir) {
     auto dock = [this](const QString& object) { return w_.findChild<QDockWidget*>(object); };
 
     steps_ = {
-        [this, tab, dock] { w_.existingMode_ = "ask"; w_.setDeveloper(false); w_.resizeDocks({w_.framesDock_}, {390}, Qt::Horizontal); dock("geometry")->raise(); tab("B"); },
+        [this, tab, dock] { w_.setDeveloper(false); w_.resizeDocks({w_.framesDock_}, {390}, Qt::Horizontal); dock("geometry")->raise(); tab("B"); },
         [this, tab, dock] { w_.view_->fit(); },
         [this, tab, dock] { grab(&w_, "main"); },
         [this, tab, dock] {   // the list with a flagged frame in sight, when the stack has one

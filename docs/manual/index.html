@@ -160,18 +160,18 @@ li.aside { list-style:none; color:var(--dim); }
 
 <section id="outputs" data-k="methods B C Cn CBn Cx Cd Cg Cg2 H A B0 CB depth map pyramid laplacian which output noise grain glow glare halo detail">
 <h2>Outputs: the stacking methods</h2>
-<p>Tick one or more in the Render panel. Each ticked output becomes a tab after the render. Start with <b>B</b> and <b>C</b>; the others appear when View &gt; Developer controls is on.</p>
+<p>Tick one or more in the Render panel. Each ticked output becomes a tab after the render. <b>B</b>, <b>C</b> and <b>CBn</b> are ticked to begin with. The others are extra outputs: with View &gt; Developer controls on, tick one under <b>Extra outputs</b> in Preferences &gt; General and it joins the panel, ticked.</p>
 <table>
   <tr><th>Output</th><th>What it does</th><th>Use it for</th></tr>
   <tr><td><b>B</b></td><td>Depth map. Finds one smooth depth per pixel and takes each pixel from the frame at that depth, with soft transitions.</td><td>The cleanest tones and backgrounds.</td></tr>
   <tr><td><b>C</b></td><td>Laplacian pyramid. Takes every detail, at every scale, from the frame where it is strongest.</td><td>The most detail and overlapping structures. Noisier, and bright highlights can glow.</td></tr>
+  <tr><td><b>CBn</b></td><td>C where the detail is above the noise and agrees with the depth map, B elsewhere.</td><td>Fewer artefacts from frames far from the true depth, without C's grain in flat areas.</td></tr>
   <tr><td><b>Cn</b> <span class="dev">developer</span></td><td>C where the detail is above the noise, B elsewhere.</td><td>C's detail without its grain in flat areas.</td></tr>
-  <tr><td><b>CBn</b> <span class="dev">developer</span></td><td>Cn that also falls back to B where C's choice disagrees with the depth map.</td><td>Fewer artefacts from frames far from the true depth.</td></tr>
   <tr><td><b>Cx</b> <span class="dev">developer</span></td><td>CBn with a stricter test: a disputed choice stays only if the next finer scale chose the same frame.</td><td>Glow around defocused highlights.</td></tr>
   <tr><td><b>Cd</b> <span class="dev">developer</span></td><td>Pyramid with its fine scales locked to B's depth.</td><td>Glints picked up from other depths.</td></tr>
   <tr><td><b>Cg</b>, <b>Cg2</b> <span class="dev">developer</span></td><td>Pyramid with its coarsest scales (one more in Cg2) taken from B.</td><td>Glare from defocused highlights.</td></tr>
   <tr><td><b>H</b> <span class="dev">developer</span></td><td>Brightness from CBn, colour from B.</td><td>C's detail with B's colour.</td></tr>
-  <tr><td><b>A</b>, <b>B0</b>, <b>CB</b> <span class="dev">developer</span></td><td>Focus-weighted average; B's raw depth, unsmoothed; CBn without the noise rule. Ticked under Tools &gt; Developer outputs.</td><td>Diagnosis.</td></tr>
+  <tr><td><b>A</b>, <b>B0</b>, <b>CB</b> <span class="dev">developer</span></td><td>Focus-weighted average; B's raw depth, unsmoothed; CBn without the noise rule.</td><td>Diagnosis.</td></tr>
 </table>
 <div class="tip">Cn equals C at smoothing 3. With Smoothing (C) at its default of 2 the two differ on about 3 % of pixels, so tick Cn only when C's smoothing is lower.</div>
 </section>
@@ -325,14 +325,14 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td><code>report.json</code></td><td>The geometry report: every frame's transform, the reference frame, the crop, µm/px.</td></tr>
   <tr><td><code>list.txt</code>, <code>stack.txt</code></td><td>The frame list with its transforms and the render's settings, for the command line.</td></tr>
 </table>
-<p>These files have the same names for every render. When the folder already holds <code>B.tif</code> or <code>C.tif</code> from an earlier render, xLamina asks before the render starts:</p>
+<p>These files have the same names for every render. What happens to the earlier ones depends on the photos they were made from:</p>
 <table>
-  <tr><th>Answer</th><th>What happens</th></tr>
-  <tr><td><b>Keep the earlier ones</b></td><td>Each earlier file is renamed with its own time, for example <code>B_2026-11-28_09-45-12.tif</code>, just before the new one is written.</td></tr>
-  <tr><td><b>Replace them</b></td><td>The new files take their place.</td></tr>
-  <tr><td><b>Cancel</b></td><td>No render.</td></tr>
+  <tr><th>The output folder holds</th><th>What happens</th></tr>
+  <tr><td><b>Files of the same stack</b></td><td>They are replaced, without a question: try settings as often as you like. It is the same stack when more than half of the photos being rendered are among those the files were made from, so dropping frames changes nothing.</td></tr>
+  <tr><td><b>Files of another stack</b></td><td>They are left alone. This render goes into a folder of its own inside, named after its first and last frame, for example <code>IMG_0412-0498</code>. Rendered again, the stack finds that folder by its photos.</td></tr>
 </table>
-<p>Tick <b>Do the same from now on</b> to make the answer the rule; <b>File &gt; Preferences &gt; General &gt; Earlier output files</b> changes it back. A render that is cancelled or fails changes nothing in the folder. A batch keeps the earlier files.</p>
+<p>Photos are recognized by file name and capture time (a JPEG by its file's time), which <code>report.json</code> records for each file. A stack that is only a part of the earlier render, or the other way round, counts as the same when it runs through most of it: every third frame does, one stack among a whole day's frames does not. When xLamina cannot tell what the files were made from, it treats them as another stack's.</p>
+<p>To keep the earlier files of the same stack as well, choose <b>File &gt; Preferences &gt; General &gt; Same stack rendered again &gt; Keep them</b>: each is renamed with its own time, for example <code>B_2026-11-28_09-45-12.tif</code>, just before the new one is written. A render that is cancelled or fails replaces nothing.</p>
 <p><b>File &gt; Open output folder</b> (<kbd>Ctrl+E</kbd>) opens it in Explorer.</p>
 </section>
 
@@ -543,12 +543,36 @@ li.aside { list-style:none; color:var(--dim); }
 </figure>
 <ul>
   <li>The composite is made with the Render panel's settings, once for each method ticked under <b>Methods</b>, the button below Make composite. B, C and CBn are ticked to begin with: you get <i>2B1C composite (B)</i>, <i>2B1C composite (C)</i> and <i>2B1C composite (CBn)</i>, the same images stacked by each method. A few seconds each.</li>
-  <li>Methods: ticked = a composite is made with that method; unticked = it is not. With the developer controls on, the other methods are listed there too. The choice is kept.</li>
+  <li>Methods: ticked = a composite is made with that method; unticked = it is not. <a href="#outputs">Extra outputs</a> ticked in Preferences are listed there too, except A, B0 and CB. The choice is kept.</li>
   <li>Images of one size are stacked as they lie, without the alignment a folder of frames gets, so the composite keeps the full size of its inputs. Outputs of one render are of one size.</li>
   <li>An image of another size, such as another program's stack of the same frames, is lined up first: with the first ticked image of the size most of the ticked images have (of two sizes with as many images each: the render's own, else the larger). It is scaled and moved as a whole, then part by part, and resampled once at 16 bits. Show both images in a pane once before, so that they are read. The status bar and the session log say how far it was moved.</li>
   <li>Two programs do not give the frames the same scale and place, so their results differ by more than a move and a scale: on a deep stack by tens of pixels, changing with depth. The part-by-part fit takes that out to about a pixel where the picture has detail. Where two depths meet, a pixel or two can remain: look at such places at 1:1.</li>
   <li>In the name, the letters are the methods of the images that went in (B, C, CBn …), F is a frame of the stack, and X is any other image.</li>
   <li>A composite can be ticked for the next one, or retouched, like any other image in the list.</li>
+</ul>
+</section>
+
+<section id="panorama" data-k="panorama micropanorama mosaic stitch stitching tiles join large specimen wider than the field of view overlap seam falloff vignetting make panorama">
+<h2>Panorama: join tiles</h2>
+<p>A specimen wider than the field of view is shot as tiles: the specimen is moved sideways between stacks, each stack is rendered, and the results are joined into one image.</p>
+<ol>
+  <li>Shoot the tiles so that each shares a fifth to a third of its width or height with its neighbours. Rows, columns and the order do not matter. Keep the magnification, the exposure and the lighting the same.</li>
+  <li>Render each stack. Use the same method for all tiles.</li>
+  <li>In the compare window, add the results with <b>Add image(s)…</b> and tick them in the first column of the list.</li>
+  <li>Press <b>Make panorama</b> under the list. The button counts the tiles ticked.</li>
+  <li>The panorama joins the list, shows in the right pane, and is written beside the first tile as a 16-bit TIFF: <i>panorama.tif</i> (then <i>panorama 2.tif</i>, and so on).</li>
+</ol>
+<ul>
+  <li>Each tile is found in the others by the picture they share, so no grid is entered. The tiles are only moved, by whole pixels: never scaled, turned or resampled. A tile's detail is in the panorama as it is in the tile.</li>
+  <li>Brightness: each tile is multiplied so that neighbours agree where they overlap. When tiles of one size, in rows and columns, agree that they are darker towards their corners, that falloff is taken out as well, so no dark bands remain along the seams; the status bar says so. In a pair or a single row it is left as it is.</li>
+  <li>Where tiles overlap, the panorama goes from one to the other over a band in the middle of the overlap.</li>
+  <li>The ragged border is cut off, up to a tenth of a tile on each side. A layout with a hole or a missing corner keeps its whole frame, black where no tile is.</li>
+  <li>A tile whose overlap with the others is not recognised is left out and named. An overlap with nothing in it (plain background, all out of focus), or with only a straight edge, cannot be matched: give such a tile more overlap, or a neighbour on another side.</li>
+  <li>Tick one image per tile: a stack's B and C together are refused. The tiles must have the same colour profile.</li>
+  <li>A message names tiles that were joined on a poor match: look at their seams.</li>
+  <li>The button cancels a panorama until its file is being written. The largest one is about 715 megapixels, what a TIFF file holds.</li>
+  <li>Tiles shot at different magnifications, or with the camera turned between them, do not fit: the seams show doubled detail.</li>
+  <li>The session log (<b>Help &gt; Open the log folder</b>) lists where each tile was put, its brightness factor, and how well each pair matched.</li>
 </ul>
 </section>
 
@@ -570,16 +594,17 @@ li.aside { list-style:none; color:var(--dim); }
 <section id="prefs" data-k="preferences options theme dark light interpolation bicubic lanczos bilinear soft frame cutoff rolling shutter warp led banding flicker updates developer reset gpu streams reader threads resident memory performance system">
 <h2>Preferences</h2>
 <p><b>File &gt; Preferences…</b> (<kbd>Ctrl+,</kbd>).</p>
-<figure class="shot mid" data-img="prefs_general" data-cursor="Correct rolling-shutter warp" data-marks="row Theme;row Interpolation;row Soft frame below;Correct rolling-shutter warp;Correct LED banding;row Earlier output files;row Updates;row Developer;Reset all settings to the defaults">
+<figure class="shot mid" data-img="prefs_general" data-cursor="Correct rolling-shutter warp" data-marks="row Theme;row Interpolation;row Soft frame below;Correct rolling-shutter warp;Correct LED banding;row Same stack rendered again;row Updates;row Developer;row Extra outputs;Reset all settings to the defaults">
   <ol class="legend">
     <li><b>Theme</b>: Dark, Light, or the system's.</li>
     <li><b>Interpolation</b>: how frames are resampled when aligned. Bicubic is the default. Lanczos 3 keeps about 1 % more fine detail, Lanczos 8 about 3 % for a few seconds more. Bilinear is softest and fastest.</li>
     <li><b>Soft frame below</b>: a frame is flagged soft (amber) when its focus energy is under this share of its neighbours'. Default 0.90. Changing it re-flags the last render at once.</li>
     <li><b>Correct rolling-shutter warp</b>: checked (default) = each frame's rows are shifted back by the displacement the alignment measured, which removes doubled edges. Unchecked = no correction.</li>
     <li><b>Correct LED banding</b>: checked = each frame's rows are divided by the brightness ripple LED flicker left across them. Unchecked (default) = no correction.</li>
-    <li><b>Earlier output files</b>: what a render does with <code>B.tif</code>, <code>C.tif</code> … of an earlier render in its output folder: ask (default), keep them renamed with their time, or replace them. See <a href="#saving">Saving</a>.</li>
+    <li><b>Same stack rendered again</b>: replace the earlier <code>B.tif</code>, <code>C.tif</code> … (default), or keep them renamed with their time. Another stack's files are never replaced. See <a href="#saving">Saving</a>.</li>
     <li><b>Updates</b>: see <a href="#updates">Updates</a>.</li>
     <li><b>Developer controls</b>: see <a href="#developer">Developer controls</a>.</li>
+    <li><b>Extra outputs</b>: checked = the output is in the Render panel and (except A, B0 and CB) among the composite's methods. Unchecked (default) = it is not offered or rendered. Needs Developer controls. See <a href="#outputs">Outputs</a>.</li>
     <li><b>Reset all settings</b>.</li>
   </ol>
 </figure>
@@ -633,7 +658,7 @@ li.aside { list-style:none; color:var(--dim); }
 
 <section id="developer" data-k="developer controls advanced radius depth resolution refine range window edge fade larger smaller developer outputs">
 <h2>Developer controls <span class="dev">developer</span></h2>
-<p><b>View &gt; Developer controls</b> (also in Preferences &gt; General), on when xLamina is first installed, shows the tuning controls: the outputs beyond B and C, Radius (C), Radius (B), the Advanced group, Tools &gt; Developer outputs, and the <a href="#depth">depth map</a> tab. Turning it off changes nothing about a render except that the extra outputs are not rendered.</p>
+<p><b>View &gt; Developer controls</b> (also in Preferences &gt; General), on when xLamina is first installed, shows the tuning controls: Radius (C), Radius (B), the Advanced group, the extra outputs ticked in Preferences, and the <a href="#depth">depth map</a> tab. Turning it off changes nothing about a render except that the extra outputs are not rendered.</p>
 <figure class="shot narrow" data-img="render_panel_developer" data-cursor="row Radius (C)" data-marks="group Outputs;row Radius (C);row Radius (B);group Advanced">
   <ol class="legend">
     <li>All the <a href="#outputs">outputs</a>.</li>
@@ -880,7 +905,7 @@ li.aside { list-style:none; color:var(--dim); }
   <tr><td>Out of memory on a smaller PC</td><td>Set Output to Half resolution, untick outputs you do not need, close other programs, and in Preferences &gt; Performance untick "Keep the frames resident in host memory".</td></tr>
   <tr><td>A very large stack renders in strips</td><td>Expected: when the depth volume does not fit the GPUs the image is rendered in overlapping strips and joined. It takes longer, and the result can be up to 3 px smaller. The progress line says so while it happens, the Done line and the geometry report afterwards.</td></tr>
   <tr><td>"… ticked frames cannot be stacked"</td><td>Files of the list are gone, unreadable or another size than when the folder was opened. They are unticked and grey now: press Render again, or put the files back and tick them.</td></tr>
-  <tr><td>"The output folder already holds B.tif …"</td><td>See <a href="#saving">Saving</a>: keep the earlier files (renamed with their time) or replace them.</td></tr>
+  <tr><td>"The output folder holds another stack's files …"</td><td>Nothing is lost: this stack is written to a folder of its own inside. See <a href="#saving">Saving</a>.</td></tr>
   <tr><td>Field of view says "unknown" in a new folder</td><td>It is kept per folder. Click <b>Last: … mm</b> beside it to take over the value last used, or type the folder's own.</td></tr>
   <tr><td>The wheel does not change a setting</td><td>Click the setting first. Without that the wheel scrolls the panel.</td></tr>
   <tr><td>Renders are slower than they were</td><td>Check Preferences &gt; Performance (both GPUs ticked, frames resident) and set Live view to Off; run the Quick benchmark.</td></tr>

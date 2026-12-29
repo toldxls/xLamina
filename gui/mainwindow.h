@@ -39,6 +39,7 @@
 #include "updater.h"
 #include "worker.h"
 
+class QGridLayout;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -175,8 +176,12 @@ private:
     void setBusy(bool busy);
     void setStatusGeometry(const JobResultData& d);
     void setTheme(const QString& theme);
-    // developer controls (View menu, off by default): the Advanced group, the two radii and the outputs beyond B and C
+    // developer controls (View menu, off by default): the Advanced group, the two radii and the extra outputs
     void setDeveloper(bool on);
+    // the outputs on offer: B, C and CBn always, an extra one once it is ticked in Preferences (developer controls)
+    bool outputOffered(int i) const;
+    void setExtraOutput(const QString& name, bool on);
+    void showOutputBoxes();
     std::vector<std::string> selectedOutputs() const;   // the ticked outputs that are on show
     bool buildJob(stackcore::JobOptions& jo, bool interactive);   // the job as the panel describes it; false when it cannot run
     PerfSettings perfFromUi() const;
@@ -250,10 +255,10 @@ private:
     void stepList(bool redo);
     void resetListHistory();     // another folder: nothing to undo, the parked rows deleted
     QString builtTag_;
-    // the output folder already holds B.tif, C.tif ... of an earlier render: "ask" before a render replaces them,
-    // "replace", or "keep" (the engine renames them with their own time). False = the render is not to start
-    bool confirmExisting(stackcore::JobOptions& jo);
-    QString existingMode_ = "ask";
+    // where a job writes: files of the same photos are replaced (or kept under their own time: existingMode_ "keep"),
+    // another stack's are left alone and the job gets a folder of its own beside them. Returns what to tell the user
+    QString placeOutputs(stackcore::JobOptions& jo, const QString& base, bool sweep = false);
+    QString existingMode_ = "replace";
     QPointer<QComboBox> existingBox_;      // its row in Preferences > General
     void syncDustRow();                    // the dust map's own row in the list, when it is a file of the open folder: grey, never stacked
     // the field of view belongs to a folder (its objective and camera): kept per folder, "unknown" for a folder
@@ -345,7 +350,6 @@ private:
     QElapsedTimer lastView_;
     QPointer<BenchmarkDialog> bench_;
     QPointer<CompareWindow> twoUp_;
-    QMenu* devOutMenu_ = nullptr;      // Tools > Developer outputs: A and B0, mirrored to hidden check boxes
     QList<GpuInfo> gpus_;
     // updates: checked against GitHub's latest release after the start (Help > Check for updates at start); a
     // newer one lights the toolbar button, whose dialog downloads and swaps the files in and restarts
@@ -408,6 +412,9 @@ private:
     QDoubleSpinBox* bradius_ = nullptr;
     QLineEdit* outDir_ = nullptr;
     QMap<QString, QCheckBox*> outputs_;
+    QGridLayout* outputGrid_ = nullptr;
+    QStringList extraOutputs_;             // the extra outputs ticked in Preferences
+    QPointer<QWidget> extraBox_;           // their boxes there, once Preferences was opened
     // performance
     QList<QCheckBox*> gpuBoxes_;
     QSpinBox* streams_ = nullptr;

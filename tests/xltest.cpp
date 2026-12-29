@@ -2,7 +2,7 @@
 //
 //   xltest [--no-gpu] [--ref FILE] [--update] [--keep] [--verbose]
 //
-// 1 The frame flags (frame_flags.h), on made-up positions. No GPU.
+// 1 The frame flags (frame_flags.h), on made-up positions, and where a render may write (sources.h). No GPU.
 // 2 A whole job on a stack this program makes: 24 frames of a textured scene with a slope and a raised disc, each
 //   focused at another depth and shifted by a known amount, one frame jumped sideways and back, one blurred. The
 //   alignment must find the shifts, the outputs must come close to the scene in focus everywhere and beat any single
@@ -14,6 +14,7 @@
 // temporary folder, whose path is printed.
 #include "stackcore/frame_flags.h"
 #include "stackcore/pipeline.h"
+#include "stackcore/sources.h"
 #include "stackcore/tiff.h"
 
 #include <chrono>
@@ -163,6 +164,163 @@ void test_flags() {
     ex[50] += 0.4;
     f = shift_flags(steps_of(ex, ey, all));
     check(flagged(f, all) == std::vector<int>{50}, "... a 0.8 px wobble: flagged (%s)", list(flagged(f, all)).c_str());
+}
+
+// ------------------------------------------------------------------------------ 1b: whose files an output folder holds
+// a 2 x 2 grey TIFF with a DateTime (none when empty)
+void tiny_tiff(const fs::path& p, const std::string& when) {
+    std::vector<uint8_t> b;
+    auto u16 = [&](unsigned v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); };
+    auto u32 = [&](unsigned v) { u16(v & 0xffff); u16(v >> 16); };
+    const unsigned n = when.empty() ? 9 : 10, after = 8 + 2 + n * 12 + 4;
+    b = {'I', 'I', 42, 0};
+    u32(8);
+    u16(n);
+    auto tag = [&](unsigned id, unsigned type, unsigned count, unsigned v) { u16(id); u16(type); u32(count); u32(v); };
+    tag(256, 4, 1, 2); tag(257, 4, 1, 2); tag(258, 3, 1, 8); tag(259, 3, 1, 1); tag(262, 3, 1, 1);
+    tag(273, 4, 1, after); tag(277, 3, 1, 1); tag(278, 4, 1, 2); tag(279, 4, 1, 4);
+    if (n == 10) tag(306, 2, 20, after + 4);
+    u32(0);
+    b.insert(b.end(), 4, 100);
+    if (n == 10) { b.insert(b.end(), when.begin(), when.end()); b.push_back(0); }
+    std::ofstream(p, std::ios::binary).write((const char*)b.data(), b.size());
+}
+
+void test_places() {
+    printf("which stack an output folder's files are of\n");
+    const fs::path root = fs::temp_directory_path() / ("xltest_places_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path day = root / "a day", out = root / "a day_stacker";
+    fs::create_directories(day);
+    auto shoot = [&](const fs::path& dir, int from, int to, int hour) {
+        std::vector<fs::path> v;
+        for (int i = from; i <= to; ++i) {
+            char name[32], when[32];
+            snprintf(name, sizeof name, "IMG_%04d.tif", i);
+            snprintf(when, sizeof when, "2026:12:13 %02d:%02d:%02d", hour, i / 60 % 60, i % 60);
+            v.push_back(dir / name);
+            tiny_tiff(v.back(), hour < 0 ? "" : when);
+        }
+        return v;
+    };
+    auto touch = [](const fs::path& p, int minutes_ago = 0) { std::ofstream(p) << "x"; fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::minutes(minutes_ago)); };
+    auto place = [&](const std::vector<fs::path>& f) { return output_place(out, f); };
+    auto wrote = [&](const OutputPlace& p, const std::vector<fs::path>& f, const std::vector<std::string>& files = {"B.tif"}) {   // as a render leaves it
+        fs::create_directories(p.dir);
+        for (auto& n : files) touch(p.dir / n);
+        std::ofstream(p.dir / "report.json") << "{\n \"per_frame\": [\n  {\"file\": \"x\"}\n ],\n "
+                                             << made_from_json(p.dir.filename().string(), add_source(p.before, files, source_frames(f))) << "\n}\n";
+    };
+    auto render = [&](const std::vector<fs::path>& f, const std::vector<std::string>& files = {"B.tif"}) { const OutputPlace p = place(f); wrote(p, f, files); return p; };
+    auto empty = [&] { fs::remove_all(out); };
+    auto plus = [](std::vector<fs::path> x, const std::vector<fs::path>& y) { x.insert(x.end(), y.begin(), y.end()); return x; };
+    auto every = [](const std::vector<fs::path>& f, int k) { std::vector<fs::path> v; for (size_t i = 0; i < f.size(); i += k) v.push_back(f[i]); return v; };
+    const auto a = shoot(day, 100, 159, 10), b = shoot(day, 160, 219, 11);
+
+    OutputPlace p = place(a);
+    check(p.dir == out && !p.same && !p.aside, "no files yet: the output folder itself");
+    wrote(p, a);
+    p = place(a);
+    check(p.dir == out && p.same, "the same photos again: the same folder");
+    p = place(b);
+    check(p.dir == out / "IMG_0160-0219" && !p.same && p.aside, "another stack: a folder of its own (%s)", p.dir.filename().string().c_str());
+    wrote(p, b);
+    check(place(b).dir == out / "IMG_0160-0219" && place(b).same && place(a).dir == out, "each stack finds its own folder again");
+    {
+        auto few = every(b, 3);
+        few.erase(few.begin());
+        p = place(few);
+        check(p.dir == out / "IMG_0160-0219" && p.same, "a third of the frames, the first one dropped: the same folder");
+        wrote(p, few);
+        p = place(b);
+        check(p.dir == out / "IMG_0160-0219" && p.same, "all of them after that: the same folder");
+    }
+    {
+        std::vector<fs::path> mix(a.begin() + 40, a.end());   // 20 of a, 60 of b
+        mix.insert(mix.end(), b.begin(), b.end());
+        check(place(mix).dir == out / "IMG_0160-0219", "mostly the second stack: the second stack's folder");
+        std::vector<fs::path> half(a.begin() + 30, a.end());   // 30 of each
+        half.insert(half.end(), b.begin(), b.begin() + 30);
+        check(!place(half).same, "half of one and half of another: neither one's folder");
+    }
+    {   // the frames of the whole day rendered by mistake, before or between
+        const std::vector<fs::path> all = plus(a, b);
+        empty();
+        render(all); render(a);
+        check(place(a).same && !place(b).same, "both stacks at once, then the first alone: the second one does not replace it");
+        empty();
+        render(a);
+        check(!place(all).same, "the first stack, then both at once: it is not replaced");
+        empty();
+        render(a);
+        const std::vector<fs::path> drift = plus(a, {b.begin(), b.begin() + 40});
+        render(drift);
+        check(!place(b).same, "a stack, then it with 40 frames of the next, then the next: not the same folder");
+        empty();
+        render(a, {"B.tif", "C.tif"}); render(every(a, 3)); render(a);
+        check(place(a).same && read_made_from(out / "report.json").size() == 1, "a try with a third of the frames between two full renders: one folder, one source");
+        touch(out / "Cn.tif");
+        check(!place(a).same, "an output nobody wrote down: left alone");
+        empty();
+        render(a);
+        fs::create_directories(out / "v1");
+        fs::rename(out / "B.tif", out / "v1" / "B.tif"); fs::copy_file(out / "report.json", out / "v1" / "report.json");
+        render(b);
+        p = place(a);
+        check(p.dir != out / "v1" && p.dir != out && !p.same, "files put aside in another folder stay as they are");
+    }
+    {   // sweeps: each variant in a folder of its own, sweep.json the list of them
+        auto sweep = [&](const std::vector<fs::path>& f) { return output_place(out, f, true); };
+        empty();
+        wrote(sweep(a), a, {"sweep.json"});
+        fs::create_directories(out / "base");
+        touch(out / "base" / "B.tif");
+        check(sweep(a).same && !sweep(b).same, "a sweep: the same stack's replaced, another's not");
+        fs::remove(out / "sweep.json");
+        check(sweep(a).same && !sweep(b).same && !place(b).same, "... also after a second one that was cancelled");
+        empty();
+        render(a);
+        p = sweep(b);
+        check(!p.same && p.dir != out, "a sweep pointed at another stack's render: a folder of its own");
+    }
+    empty();
+    render(a); render(b);
+    {
+        for (auto& f : a) fs::last_write_time(f, fs::file_time_type::clock::now() + std::chrono::hours(1));
+        check(place(a).same, "the same photos exported again: the same folder");
+        shoot(day, 100, 159, 15);
+        p = place(a);
+        check(!p.same && p.aside && p.dir == out / "IMG_0100-0159", "other photos under the same file names: a folder of their own");
+        shoot(day, 100, 159, 10);
+    }
+    {
+        fs::remove(out / "report.json");
+        p = place(a);
+        check(!p.same && p.aside, "files with nothing that says what they are of: left alone");
+        // a folder written by 1.6.0 and before: list.txt only
+        std::ofstream l(out / "list.txt");
+        for (auto& f : a) l << f.string() << " 1 0 -0.5 0.25\n";
+        l.close();
+        fs::last_write_time(out / "list.txt", fs::file_time_type::clock::now() + std::chrono::seconds(5));
+        check(place(a).same && place(a).dir == out && place(b).same && place(b).dir != out, "a folder of an earlier version, by its list.txt");
+        touch(out / "C.tif", 60);
+        check(!place(a).same, "... with an output of an earlier render beside it: left alone");
+        fs::remove(out / "C.tif");
+        shoot(day, 100, 159, 15);
+        for (auto& f : a) fs::last_write_time(f, fs::file_time_type::clock::now() + std::chrono::hours(1));
+        check(!place(a).same, "... whose frames' files have been written since: left alone");
+    }
+    {
+        const fs::path d2 = root / "no times";
+        fs::create_directories(d2);
+        const auto n1 = shoot(d2, 1, 20, -1);
+        for (auto& f : n1) fs::last_write_time(f, fs::file_time_type::clock::now() - std::chrono::hours(5));
+        p = output_place(root / "nt", n1);
+        wrote(p, n1);
+        check(output_place(root / "nt", n1).same, "photos without a capture time: known by their files' time");
+        shoot(d2, 1, 20, -1);
+        check(!output_place(root / "nt", n1).same, "... and not once those files are others");
+    }
+    fs::remove_all(root);
 }
 
 // --------------------------------------------------------------------------------------- 2: a whole job on a made stack
@@ -541,6 +699,8 @@ int main(int argc, char** argv) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     test_flags();
+    try { test_places(); }
+    catch (const std::exception& e) { check(false, "the output folder test ended on an error: %s", e.what()); }
     if (gpu) {
         try { test_job(ref, update, keep, verbose); }
         catch (const std::exception& e) { check(false, "the job test ended on an error: %s", e.what()); }

@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QDrag>
+#include <QElapsedTimer>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -42,6 +43,7 @@
 #include <thread>
 
 #include "diaglog.h"
+#include "panorama.h"
 #include "prefs.h"
 #include "stackcore/compose.h"
 #include "stackcore/depth.h"
@@ -543,6 +545,13 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     compositeBtn_->setToolTip("Stacks the ticked images again, as if they were frames, with the Render panel's settings,\n"
                               "once for each method ticked under Methods. The result is named by what went in: 2B1C = two B and one C.");
     connect(compositeBtn_, &QPushButton::clicked, this, &CompareWindow::makeComposite);
+    panoBtn_ = new QPushButton("Make panorama");
+    panoBtn_->setEnabled(false);
+    panoBtn_->setToolTip("Joins the ticked images into one: tiles of a specimen larger than the field of view,\n"
+                         "each overlapping its neighbours by a fifth to a third. The tiles are found in each other,\n"
+                         "shifted into place (never scaled or turned), matched in brightness and blended.\n"
+                         "The panorama is written beside the first tile and added to the list.");
+    connect(panoBtn_, &QPushButton::clicked, this, &CompareWindow::makePanorama);
     // the methods a composite is made with: B, C and CBn to begin with, the others a tick away (the menu stays open
     // while its boxes are ticked)
     methodsBtn_ = new QToolButton;
@@ -697,6 +706,7 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
         l->addWidget(compositeBtn_);
         methodsBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         l->addWidget(methodsBtn_);
+        l->addWidget(panoBtn_);
         left->addWidget(w);
     }
     left->addWidget(regionList_);
@@ -729,7 +739,11 @@ CompareWindow::CompareWindow(QWidget* parent) : QMainWindow(parent) {
     QTimer::singleShot(0, this, &CompareWindow::restoreFiles);
 }
 
-CompareWindow::~CompareWindow() { loader_.stop(); }
+CompareWindow::~CompareWindow() {
+    loader_.stop();
+    panoCancel_ = true;
+    if (panoThread_.joinable()) panoThread_.join();   // (a file being written is finished first)
+}
 
 // The stroke under way is finished: the button was released, or something else happened during the drag (a key that
 // undoes, resets or picks another image to paint from) that must find no stroke half-made.
@@ -1752,6 +1766,16 @@ void CompareWindow::trimCache() {
 // ----------------------------------------------------------------------------- retouch
 
 // the 16-bit RGB of an entry: its TIFF when it has one (and the profile for the output), else its 8-bit image x 257
+QString CompareWindow::fileOf(const Entry& e) const {
+    if (!e.render || e.path.isEmpty()) return e.path;
+    // a render's output: its file only while that is still the file that render wrote
+    const QFileInfo fi(e.path);
+    if (fi.exists() && fi.lastModified() == e.fileTime) return e.path;
+    // set aside by a later render under its own time (the engine's keep_existing), or replaced
+    const QString aside = QDir(fi.absolutePath()).filePath(fi.completeBaseName() + "_" + e.fileTime.toString("yyyy-MM-dd_HH-mm-ss") + "." + fi.suffix());
+    return e.fileTime.isValid() && QFileInfo::exists(aside) ? aside : QString();
+}
+
 bool CompareWindow::load16(const Entry& e, std::vector<uint16_t>& out, int& w, int& h, std::vector<uint8_t>* icc, QColorSpace* space, bool* eight) {
     if (eight) *eight = false;
     if (space) *space = QColorSpace();
@@ -1782,15 +1806,7 @@ bool CompareWindow::load16(const Entry& e, std::vector<uint16_t>& out, int& w, i
             return true;
         }
     }
-    QString path = e.path;
-    if (e.render && !path.isEmpty()) {   // an earlier render's output: its file only while that is still the file that render wrote
-        const QFileInfo fi(path);
-        if (!fi.exists() || fi.lastModified() != e.fileTime) {
-            // set aside by a later render under its own time (the engine's keep_existing), or replaced
-            const QString aside = QDir(fi.absolutePath()).filePath(fi.completeBaseName() + "_" + e.fileTime.toString("yyyy-MM-dd_HH-mm-ss") + "." + fi.suffix());
-            path = e.fileTime.isValid() && QFileInfo::exists(aside) ? aside : QString();
-        }
-    }
+    const QString path = fileOf(e);
     if (!path.isEmpty()) {
         TiffInfo info = tiff_probe(path.toStdWString());
         if (info.ok() && info.samples >= 3) {
@@ -3625,17 +3641,17 @@ QString CompareWindow::compositeLabel(const QList<int>& picks) const {
     return s;
 }
 
-// the ticked methods that are on offer (the ones past the first three only with the developer controls)
+// the ticked methods that are on offer
 QStringList CompareWindow::compositeMethods() const {
     QStringList out;
     for (int i = 0; i < methodBox_.size(); ++i)
-        if (methodBox_[i]->isChecked() && (moreMethods_ || i < kFirstMethods)) out << methodBox_[i]->text();
+        if (methodBox_[i]->isChecked() && (i < kFirstMethods || offered_.contains(methodBox_[i]->text()))) out << methodBox_[i]->text();
     return out;
 }
 
-void CompareWindow::setMoreMethods(bool on) {
-    moreMethods_ = on;
-    for (int i = kFirstMethods; i < methodAct_.size(); ++i) methodAct_[i]->setVisible(on);
+void CompareWindow::setOfferedMethods(const QStringList& names) {
+    offered_ = names;
+    for (int i = kFirstMethods; i < methodAct_.size(); ++i) methodAct_[i]->setVisible(offered_.contains(methodBox_[i]->text()));
     updateCompositeButton();
 }
 
@@ -3655,6 +3671,167 @@ void CompareWindow::updateCompositeButton() {
     compositeBtn_->setText(compositing_ ? "Making the composite…" : picks.size() >= 2 && methods.isEmpty() ? "Make composite: tick a method"
                            : picks.size() >= 2 ? QString("Make composite (%1)").arg(compositeLabel(picks))
                            : picks.size() == 1 ? "Make composite: tick one more" : "Make composite");
+    if (panoBtn_) {
+        panoBtn_->setEnabled(stitching_ ? !panoCancel_ && !panoWriting_ : picks.size() >= 2);
+        panoBtn_->setText(stitching_ ? (panoWriting_ ? "Writing the panorama…" : panoCancel_ ? "Cancelling…" : "Cancel the panorama") : picks.size() >= 2 ? QString("Make panorama (%1 tiles)").arg(picks.size()) : "Make panorama");
+    }
+}
+
+// ----------------------------------------------------------------------------- panorama
+
+namespace {
+const char* const kPanoWriting = "Panorama: writing the file…";
+
+// a name in that folder no file has yet: panorama.tif, panorama 2.tif, ...
+QString freePanoramaName(const QString& folder) {
+    for (int k = 1;; ++k) {
+        const QString fn = QDir(folder).filePath(k == 1 ? QString("panorama.tif") : QString("panorama %1.tif").arg(k));
+        if (!QFileInfo::exists(fn)) return fn;
+    }
+}
+
+// the tiles joined and written; what to tell about it (the summary, or why not; nothing when it was cancelled)
+bool stitchToFile(const std::vector<PanoTile>& tiles, const std::vector<uint8_t>& icc, QString& file, QString& said, bool& falloff,
+                  const std::function<void(const QString&)>& progress = {}, const std::atomic<bool>* cancel = nullptr) {
+    falloff = false;
+    try {
+        PanoResult r = stitchTiles(tiles, progress, cancel);
+        if (r.cancelled) { said.clear(); return false; }
+        if (!r.ok) { said = r.why; return false; }
+        const QString sum = r.summary(tiles);
+        if (cancel && cancel->load()) { said.clear(); return false; }
+        if (progress) progress(kPanoWriting);
+        if (QFileInfo::exists(file)) file = freePanoramaName(QFileInfo(file).absolutePath());   // (taken since it was chosen)
+        std::string why;
+        if (!stackcore::write_tiff_rgb16(file.toStdString(), r.rgb, r.w, r.h, icc, &why)) { said = QString("%1 could not be written: %2").arg(QDir::toNativeSeparators(file), QString::fromStdString(why)); return false; }
+        said = sum;
+        falloff = r.corner != 1.0;
+        return true;
+    } catch (const std::bad_alloc&) {
+        said = "This PC ran out of memory (RAM) for a panorama of this size.";
+    } catch (const std::exception& e) {
+        said = QString("An error: %1").arg(QString::fromLocal8Bit(e.what()));
+    }
+    return false;
+}
+}  // namespace
+
+void CompareWindow::makePanorama() {
+    if (stitching_) {   // the button says Cancel while one is being made
+        panoCancel_ = true;
+        panoBtn_->setEnabled(false);
+        panoBtn_->setText("Cancelling…");
+        return;
+    }
+    QList<int> picks;
+    for (int i = 0; i < entries_.size(); ++i) if (entries_[i].pick) picks << i;
+    if (picks.size() < 2) { refuse("Tick the tiles first: two or more images that overlap each other.", 6000); return; }
+    auto tiles = std::make_shared<std::vector<PanoTile>>();
+    std::vector<uint8_t> icc;
+    QColorSpace space;
+    QString folder, bad;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    try {
+        for (int i : picks) {
+            PanoTile t;
+            std::vector<uint8_t> profile;
+            QColorSpace cs;
+            if (!entries_[i].path.isEmpty() && entries_[i].render != renderId_ && fileOf(entries_[i]).isEmpty()) { bad = QString("the file of %1 was replaced by a later render. Untick it.").arg(entries_[i].name); break; }
+            if (!load16(entries_[i], t.px, t.w, t.h, &profile, &cs)) { bad = QString("%1 is not read yet. Show it in a pane once, then try again.").arg(entries_[i].name); break; }
+            t.name = entries_[i].name;
+            if (tiles->empty()) { icc = profile; space = cs; }
+            else if (cs != space) {   // the same numbers mean other colours there
+                bad = QString("%1 and %2 have different colour profiles (%3, %4). Render or export the tiles with the same one.")
+                          .arg(tiles->front().name, t.name, space.description().isEmpty() ? "sRGB" : space.description(), cs.description().isEmpty() ? "sRGB" : cs.description());
+                break;
+            }
+            if (folder.isEmpty() && !entries_[i].path.isEmpty()) folder = QFileInfo(entries_[i].path).absolutePath();
+            tiles->push_back(std::move(t));
+        }
+    } catch (const std::bad_alloc&) { bad = "This PC ran out of memory (RAM) reading the tiles."; }
+    QApplication::restoreOverrideCursor();
+    if (folder.isEmpty() && render_) folder = render_->outDir;
+    if (bad.isEmpty() && folder.isEmpty()) bad = "None of the ticked images is a file, and there is no render's folder: no place to write the panorama.";
+    if (!bad.isEmpty()) { refuse("Panorama: " + bad, 9000); return; }
+    const QString file = freePanoramaName(folder);
+    if (panoThread_.joinable()) panoThread_.join();   // (the last one: it has ended)
+    panoCancel_ = false;
+    panoWriting_ = false;
+    stitching_ = true;
+    updateCompositeButton();
+    try {
+        panoThread_ = std::thread([this, tiles, icc, name = file] {
+            QString file = name;
+            QString said;
+            bool falloff = false;
+            const bool ok = stitchToFile(*tiles, icc, file, said, falloff,
+                                         [this](const QString& s) { QMetaObject::invokeMethod(this, [this, s] {
+                                             if (!stitching_) return;
+                                             if (s == kPanoWriting) { panoWriting_ = true; updateCompositeButton(); }
+                                             statusBar()->showMessage(s);
+                                         }, Qt::QueuedConnection); }, &panoCancel_);
+            const int n = (int)tiles->size();
+            QMetaObject::invokeMethod(this, [this, ok, file, said, n, falloff] { panoramaDone(ok, file, said, n, falloff); }, Qt::QueuedConnection);
+        });
+    } catch (const std::system_error&) { panoramaDone(false, file, "Windows could not start the work.", (int)tiles->size(), false); }
+}
+
+void CompareWindow::panoramaDone(bool ok, const QString& file, const QString& said, int tiles, bool falloff) {
+    stitching_ = false;
+    updateCompositeButton();
+    DiagLog::write(QString("panorama: %1\n%2").arg(ok ? QDir::toNativeSeparators(file) : said.isEmpty() ? QString("cancelled") : QString("failed"), said));
+    if (!ok) {
+        statusBar()->showMessage(said.isEmpty() ? "Panorama cancelled: nothing was written." : "The panorama was not made.", 8000);
+        if (!said.isEmpty()) QMessageBox::warning(this, "xLamina", "The panorama was not made.\n\n" + said);
+        return;
+    }
+    const int left = said.count("NOT placed");
+    addFile(QFileInfo(file).fileName(), file, QString("panorama of %1 tiles").arg(tiles - left));
+    // shown by its path (a panorama.tif of another folder may have the plain name); while retouching the right pane
+    // is the source, and stays
+    if (!rt_.on)
+        for (int i = 0; i < entries_.size(); ++i) if (sameFile(entries_[i].path, file)) { showIn(1, i); break; }
+    statusBar()->showMessage(QString("Panorama written to %1: %2.%3%4").arg(QDir::toNativeSeparators(file), said.section(" (", 0, 0),
+                                                                          falloff ? QString(" The tiles' darker corners were evened out.") : QString(),
+                                                                          left ? QString(" %1 of the tiles left out.").arg(left) : QString()), 20000);
+    QStringList tell;
+    if (left) tell << QString("%1 of the %2 tiles left out: no overlap with the ones joined was recognised.").arg(left).arg(tiles);
+    if (said.contains("check the seam")) tell << "Some tiles match poorly where they overlap: look at the seams named below.";
+    if (!tell.isEmpty()) QMessageBox::information(this, "xLamina", tell.join("\n\n") + "\n\n" + said);
+}
+
+// the button itself, with the ticks as they stand: pressed, waited for (the panorama is made on its thread)
+QString CompareWindow::testPanoramaButton(bool cancel) {
+    const QString text = panoBtn_->text();
+    if (!panoBtn_->isEnabled()) return QString("button \"%1\" is off").arg(text);
+    panoBtn_->click();
+    const QString during = panoBtn_->text();
+    QElapsedTimer t;
+    t.start();
+    if (cancel) QTimer::singleShot(500, this, [this] { if (stitching_) panoBtn_->click(); });
+    while (stitching_ && t.elapsed() < 180000) QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
+    return QString("button \"%1\" -> \"%2\" -> \"%3\" | %4 | %5").arg(text, during, panoBtn_->text(), statusBar()->currentMessage(), testList());
+}
+
+QString CompareWindow::testPanorama(const QStringList& names, const QString& file) {
+    std::vector<PanoTile> tiles;
+    std::vector<uint8_t> icc;
+    for (const QString& nm : names) {
+        const int i = indexOf(nm);
+        if (i < 0) return "no such image: " + nm;
+        PanoTile t;
+        std::vector<uint8_t> profile;
+        if (!load16(entries_[i], t.px, t.w, t.h, &profile)) return nm + " could not be read";
+        t.name = nm;
+        if (tiles.empty()) icc = profile;
+        tiles.push_back(std::move(t));
+    }
+    QString said;
+    bool falloff = false;
+    QString to = file;
+    const bool ok = stitchToFile(tiles, icc, to, said, falloff);
+    if (ok) { addFile(QFileInfo(file).fileName(), file, QString("panorama of %1 tiles").arg(tiles.size())); select(1, QFileInfo(file).fileName()); }
+    return QString(ok ? "ok\n" : "FAILED: ") + said;
 }
 
 namespace {
@@ -3910,9 +4087,14 @@ void CompareWindow::makeComposite() {
         const Entry& e = entries_[i];
         Src s;
         s.i = i;
-        if (!e.path.isEmpty() && !e.px16) {
-            const TiffInfo t = tiff_probe(e.path.toStdWString());
-            if (t.ok() && t.samples == 3 && t.bits == 16 && !t.jpeg && !t.raw) { s.file = e.path; s.w = (int)t.width; s.h = (int)t.height; }
+        const QString own = fileOf(e);
+        if (own.isEmpty() && !e.path.isEmpty() && e.render != renderId_) {
+            fail(QString("Make composite: the file of %1 was replaced by a later render. Untick it.").arg(e.name));   // (only its 8-bit picture on screen is left)
+            return;
+        }
+        if (!own.isEmpty() && !e.px16) {
+            const TiffInfo t = tiff_probe(own.toStdWString());
+            if (t.ok() && t.samples == 3 && t.bits == 16 && !t.jpeg && !t.raw) { s.file = own; s.w = (int)t.width; s.h = (int)t.height; }
         }
         if (s.file.isEmpty()) {
             if (e.image.isNull()) { fail(QString("Make composite: %1 is not read yet. Show it in a pane once, then try again.").arg(e.name)); return; }

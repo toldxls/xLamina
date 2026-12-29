@@ -2,6 +2,13 @@
 
 The newest version first. In the program: Help > What's new.
 
+## 1.7.0 (29 December 2026)
+
+- **Outputs:** B, C and CBn are the standard outputs, ticked at the first start of this version. The others are ticked in Preferences > General > Extra outputs (with Developer controls on).
+- **Output files:** rendering the same photos again replaces their files without asking. Another stack's files are left alone: that render gets its own folder inside the output folder, named after its frames.
+- **Panorama:** tick two or more images that overlap each other in the compare window's list and press **Make panorama**. The tiles are found in each other, moved into place, matched in brightness and joined into one image, written beside the first tile.
+- **Make composite** no longer takes a later render's file for an earlier one's.
+
 ## 1.6.0 (12 December 2026)
 
 - **Frame graph** (F7, beside Check frames): each frame's shift, sharpness and warp against the shot number, in the list's colours; frames can be dropped on the graph, and a stack set against an earlier one.
